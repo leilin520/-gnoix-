@@ -43,6 +43,13 @@ targets:
       PRODUCT_BUNDLE_IDENTIFIER: com.gnoix.GnoixPluginKit
       SWIFT_VERSION: "5.0"
       DEFINES_MODULE: "YES"
+      # 关键：宿主自己的 GnoixPluginKit 是按 library evolution（BUILD_LIBRARY_FOR_DISTRIBUTION=YES）
+      # 编的（见 Gnoix.xcodeproj/project.pbxproj 里该 target 的两处设置）。可演进框架的
+      # public static let 只通过 getter 对外暴露（符号 …6sharedACvgZ），不导出存储符号
+      # （…6sharedACvau）。本地契约层若按默认（非可演进）编译，插件会引用存储符号，
+      # 宿主加载时 dlopen 报错 Symbol not found。本地也开可演进，插件引用的符号就和
+      # 宿主导出的一致（影幕插件引用的就是 getter 符号，所以它能正常加载）。
+      BUILD_LIBRARY_FOR_DISTRIBUTION: "YES"
       CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES: "YES"
       CLANG_WARN_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES: "NO"
       OTHER_LDFLAGS: $(inherited) -lz
