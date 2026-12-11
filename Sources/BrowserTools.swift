@@ -3,7 +3,8 @@
 //  VideoSnifferBrowser
 //
 //  v1.4.0 新增的浏览器工具：页内搜索、阅读模式 / 提取正文、看图模式、
-//  长截屏（在 BrowserTab 里）、广告拦截规则、自定义播放器脚本与播放页。
+//  长截屏（在 BrowserTab 里）、广告拦截规则、自定义播放器脚本
+//  （播放本体 v1.5.0 起是悬浮窗，见 FloatingPlayer.swift）。
 //
 //  JS 全部经 evaluateJavaScript / callAsyncJavaScript 注入：
 //  - 页内搜索的高亮 <mark> 在关闭时完整还原 DOM；
@@ -40,7 +41,8 @@ struct PageImage: Identifiable {
 }
 
 /// 自定义播放器要播的视频（带 Referer / Cookie / UA 请求头，
-/// 很多站点校验这些，不带会 403）。
+/// 很多站点校验这些，不带会 403）。v1.5.0 起在悬浮窗里播；
+/// cookies/sourcePage 供悬浮窗里的“下载视频”走既有下载入口。
 struct CustomPlayerRequest: Identifiable {
     let id = UUID()
     let url: URL
@@ -48,6 +50,10 @@ struct CustomPlayerRequest: Identifiable {
     let referer: String?
     let cookieHeader: String?
     let userAgent: String?
+    /// 发现视频的页面（下载命名/Referer 用）。
+    let sourcePage: URL?
+    /// 页面 Cookie（下载入口要数组形式，与嗅探列表下载一致）。
+    let cookies: [HTTPCookie]
 }
 
 // MARK: - 注入脚本
@@ -335,6 +341,32 @@ enum PageScripts {
           break;
         }
       }
+    })()
+    """
+
+    /// 地址栏播放按钮（v1.5.0 悬浮窗入口）：找页面上正在播的视频
+    /// （没有就第一个有地址的），暂停页面全部视频防双声，
+    /// 把 {url, title} 以 JSON 字符串回传；找不到返回空串。
+    static let floatingPlayerProbe = """
+    (function(){
+      var vids = document.querySelectorAll('video');
+      var pick = null;
+      for (var i = 0; i < vids.length; i++) {
+        if (!vids[i].paused && (vids[i].currentSrc || vids[i].src)) { pick = vids[i]; break; }
+      }
+      if (!pick) {
+        for (var j = 0; j < vids.length; j++) {
+          if (vids[j].currentSrc || vids[j].src) { pick = vids[j]; break; }
+        }
+      }
+      for (var k = 0; k < vids.length; k++) {
+        try { vids[k].pause(); } catch(err) {}
+      }
+      if (!pick) return '';
+      return JSON.stringify({
+        url: pick.currentSrc || pick.src || '',
+        title: pick.title || pick.getAttribute('aria-label') || document.title || ''
+      });
     })()
     """
 }
@@ -850,64 +882,6 @@ struct ImageViewerView: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         return formatter.string(from: Date())
-    }
-}
-
-// MARK: - 自定义播放器播放页
-
-/// 自定义播放器：用插件自己的 AVPlayer 播网页视频（带 Referer/Cookie/UA）。
-/// 直链与 HLS 都能播；blob:/MSE 拼出来的流没有直链，解析不到时不会走到这里
-/// （BrowserTab 会先用嗅探结果兜底，仍不行就恢复页面播放并提示）。
-struct RemoteVideoPlayerSheet: View {
-    let request: CustomPlayerRequest
-    @Environment(\.dismiss) private var dismiss
-    @State private var player: AVPlayer?
-
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                if let player {
-                    VideoPlayer(player: player)
-                        .ignoresSafeArea()
-                } else {
-                    ProgressView()
-                        .tint(.white)
-                }
-            }
-            .navigationTitle(request.title.isEmpty ? "视频" : request.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            .onAppear {
-                var headers: [String: String] = [:]
-                if let referer = request.referer {
-                    headers["Referer"] = referer
-                }
-                if let cookieHeader = request.cookieHeader {
-                    headers["Cookie"] = cookieHeader
-                }
-                if let userAgent = request.userAgent {
-                    headers["User-Agent"] = userAgent
-                }
-                // AVURLAssetHTTPHeaderFieldsKey 在 SDK 里没有公开的 Swift 常量，
-                // 只能用字符串字面量（AVFoundation 按名字读这个 key）。
-                let asset = AVURLAsset(
-                    url: request.url,
-                    options: ["AVURLAssetHTTPHeaderFieldsKey": headers]
-                )
-                let newPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-                player = newPlayer
-                newPlayer.play()
-            }
-            .onDisappear {
-                player?.pause()
-                player = nil
-            }
-        }
     }
 }
 

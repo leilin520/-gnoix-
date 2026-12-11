@@ -70,6 +70,9 @@ final class BrowserViewModel: NSObject, ObservableObject {
     let history: HistoryStore
     /// 自定义常用网址（全部标签共用）。
     let customLinks: CustomLinksStore
+    /// 悬浮窗播放器（v1.5.0）：挂在会话层不绑标签，
+    /// 切页面/标签继续播，点 × 才关。
+    let floatingPlayer = FloatingPlayerController()
 
     // MARK: - 内部
 
@@ -341,6 +344,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
     func onDeactivate() {}
 
     func onUnload() {
+        floatingPlayer.close()
         tabs.forEach { $0.dispose() }
         tabs.removeAll()
         selectedTabID = nil

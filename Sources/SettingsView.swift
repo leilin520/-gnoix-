@@ -157,7 +157,7 @@ struct SettingsView: View {
                     .onChange(of: customPlayer) { newValue in
                         applyCustomPlayer(newValue)
                     }
-                Text("打开后点网页视频会用插件自己的播放器播放；没有直链的分片拼流解析不了时会恢复页面播放并提示。")
+                Text("打开后，嗅到视频的页面地址栏右侧会出现播放按钮，点一下（或直接点网页视频）视频以悬浮窗播放，切页面也继续播；没有直链的分片拼流解析不了时会恢复页面播放并提示。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

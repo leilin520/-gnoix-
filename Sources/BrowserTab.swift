@@ -21,7 +21,7 @@ import AVFoundation
 import GnoixPluginKit
 
 @MainActor
-final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
+final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
 
     let id = UUID()
 
@@ -52,8 +52,6 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     @Published var isFindBarVisible: Bool = false
     @Published private(set) var findMatchCount: Int = 0
     @Published private(set) var findCurrentIndex: Int = -1
-    /// 自定义播放器待播请求（浏览页据此弹播放页）。
-    @Published var customPlayerRequest: CustomPlayerRequest?
     /// 一次性提示（自定义播放器解析不了、翻译失败等），浏览页弹 alert。
     @Published var noticeMessage: String?
     /// 待确认的跳出 App 导航（v1.4.3）：网页试图跳到其他 App 时拦下，
@@ -184,6 +182,10 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
+        // v1.5.0：接管 window.open / target="_blank"（此前没设 uiDelegate，
+        // 这类导航被 WebKit 直接丢弃；现在 http/https 在当前标签打开，
+        // 跳 App 协议走底部询问，见 createWebViewWith）。
+        webView.uiDelegate = self
         // v1.2.2：不用 WKWebView 自带的左右滑前进/后退手势，改由 WebViewContainer
         // 的左缘右滑手势处理（回上一页；已在第一页再右滑回主页），避免两个手势打架。
         webView.allowsBackForwardNavigationGestures = false
@@ -454,7 +456,8 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     ///     从已加载页面跳别的站反而可能被误拦。
     ///
     /// 新启发式（按顺序判断）：
-    ///  - 子框架导航永不拦（iframe 合法跨站加载，广告 iframe 归广告拦截管）；
+    ///  - 子框架的 http/https 导航不拦（iframe 合法跨站加载，广告 iframe
+    ///    归广告拦截管；子框架跳 App 协议 v1.5.0 起照拦，见函数内注释）；
     ///  - 点链接/表单/前进后退/刷新永远放行（用户或应用明确发起）；
     ///    点链接与表单同时用掉点按额度，表单另给一次 15 秒跨站宽限
     ///    （支付/登录网关的 JS 跳转）；
@@ -476,22 +479,24 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     /// meituan://、tel:）时拦下并在页面底部横幅询问是否前往
     /// （见 promptAppJump / pendingRedirect）。开关关着时跳 App 行为与
     /// v1.4.1 一致：直接放行（系统/WKWebView 自行处理）。
+    ///
+    /// v1.5.0 修跳 App 拦不到：v1.4.3 把子框架 guard 放在 scheme 检查
+    /// 之前，广告/唤端 iframe 里发 bilibili://、meituan://（经典唤端
+    /// 手法：隐藏 iframe 的 src 设成 App 协议）直接被放行，系统随即
+    /// 打开对应 App。现在 scheme 检查提到函数最前面、任意框架
+    /// （主框架/子框架/window.open 的 nil targetFrame）都拦；
+    /// 子框架的 http/https 导航仍不拦（iframe 合法跨站加载）。
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
-        // 子框架不拦，也不消耗任何放行额度。
-        guard isMainFrame else {
-            decisionHandler(.allow)
-            return
-        }
-        // 跳出 App（v1.4.3 新增）：主框架导航到非 http/https 协议
-        // （bilibili://、meituan://、weixin://、alipays://、taobao://、
-        // itms-apps://、tel:、sms:、mailto: 等）就是要离开浏览器去别的
-        // App。开关开着时一律拦下（点链接触发的也拦），底部横幅询问
-        // 是否前往；about/data/blob/javascript 是页面内部协议，不算跳 App。
+        // 跳出 App：导航到非 http/https 协议（bilibili://、meituan://、
+        // weixin://、alipays://、taobao://、itms-apps://、tel:、sms:、
+        // mailto: 等）就是要离开浏览器去别的 App。开关开着时一律拦下
+        // ——点链接、JS 跳转、window.open、隐藏 iframe 唤端都算，
+        // 底部横幅询问是否前往；about/data/blob/javascript 是页面内部
+        // 协议，不算跳 App。必须在子框架 guard 之前判断（见上）。
         // 开关关着时不进这里，后面的流程与 v1.4.1 完全一致（放行）。
         if blockRedirectsEnabled,
            let target = navigationAction.request.url,
@@ -499,6 +504,12 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
            !["http", "https", "about", "data", "blob", "javascript"].contains(scheme) {
             promptAppJump(to: target)
             decisionHandler(.cancel)
+            return
+        }
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        // 子框架的 http/https 导航不拦，也不消耗任何放行额度。
+        guard isMainFrame else {
+            decisionHandler(.allow)
             return
         }
         switch navigationAction.navigationType {
@@ -627,6 +638,33 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         pendingRedirect = PendingRedirect(url: target)
     }
 
+    // MARK: - WKUIDelegate（新窗口请求）
+
+    /// window.open / target="_blank"（v1.5.0 新增；此前没设 uiDelegate，
+    /// 这类导航被 WebKit 丢弃，点了没反应）。
+    /// - 跳 App 协议：开关开着时底部询问（正常流程 decidePolicyFor 已先
+    ///   拦下，这里是第二道防线）；关着时与旧版一致，不打开。
+    /// - http/https：在当前标签打开（不新开标签，避免标签爆炸；
+    ///   按应用发起的加载标记，自动跳转拦截不误拦）。
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        guard let target = navigationAction.request.url,
+              let scheme = target.scheme?.lowercased() else {
+            return nil
+        }
+        if scheme == "http" || scheme == "https" {
+            load(target)
+        } else if blockRedirectsEnabled,
+                  !["about", "data", "blob", "javascript"].contains(scheme) {
+            promptAppJump(to: target)
+        }
+        return nil
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
         provisionalInFlight = true
@@ -752,9 +790,10 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         }
     }
 
-    /// 自定义播放器点按：地址是 http(s) 直链/HLS 就用插件播放器播；
-    /// 是 blob:/空（MSE 拼流）就拿嗅探到的地址兜底（优先直链，其次 HLS）；
-    /// 还解析不了就恢复页面播放并提示，不让用户卡在暂停的页面上。
+    /// 自定义播放器点按 / 地址栏播放按钮：地址是 http(s) 直链/HLS 就用
+    /// 悬浮窗播；是 blob:/空（MSE 拼流）就拿嗅探到的地址兜底
+    /// （优先直链，其次 HLS）；还解析不了就恢复页面播放并提示，
+    /// 不让用户卡在暂停的页面上。
     private func handleCustomPlayerTap(rawURL: String, title: String) {
         var resolved: URL?
         if let url = URL(string: rawURL),
@@ -773,19 +812,42 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
             return
         }
         let referer = currentURL?.absoluteString
+        let sourcePage = currentURL
         let userAgent = desktopUAEnabled ? Self.desktopUserAgent : nil
         let displayTitle = title.isEmpty ? pageTitle : title
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self else { return }
             Task { @MainActor in
-                self.customPlayerRequest = CustomPlayerRequest(
+                // v1.5.0：不再弹播放页，交给挂在 ViewModel 上的悬浮窗播
+                // （切页面/标签继续播；已有悬浮窗则换掉当前视频）。
+                self.owner?.floatingPlayer.play(request: CustomPlayerRequest(
                     url: videoURL,
                     title: displayTitle,
                     referer: referer,
                     cookieHeader: Self.cookieHeader(from: cookies, for: videoURL),
-                    userAgent: userAgent
-                )
+                    userAgent: userAgent,
+                    sourcePage: sourcePage,
+                    cookies: cookies
+                ))
             }
+        }
+    }
+
+    /// 地址栏胶囊里的播放按钮（v1.5.0，自定义播放器开且嗅到视频时显示）：
+    /// 探针脚本找页面正在播的视频并暂停页面全部视频防双声，
+    /// 地址解析与点按播放同一套（直链优先、嗅探兜底）。
+    func openFloatingPlayer() {
+        webView.evaluateJavaScript(PageScripts.floatingPlayerProbe) { [weak self] result, _ in
+            guard let self else { return }
+            var rawURL = ""
+            var title = ""
+            if let json = result as? String, !json.isEmpty,
+               let data = json.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                rawURL = dict["url"] as? String ?? ""
+                title = dict["title"] as? String ?? ""
+            }
+            self.handleCustomPlayerTap(rawURL: rawURL, title: title)
         }
     }
 

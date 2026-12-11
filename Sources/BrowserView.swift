@@ -74,6 +74,11 @@ struct BrowserView: View {
                 Color.clear
             }
         }
+        // 悬浮窗播放器（v1.5.0）：盖在浏览器内容之上、挂在 ViewModel 上，
+        // 切页面/标签继续播；Sheet 打开时在 Sheet 之下（模态优先，正常）。
+        .overlay {
+            FloatingPlayerView(controller: viewModel.floatingPlayer)
+        }
         .sheet(item: $activeSheet, onDismiss: {
             if let pending = pendingSheet {
                 pendingSheet = nil
@@ -174,7 +179,7 @@ struct TabContentView: View {
                 if tab.isShowingHome {
                     HomePageView(viewModel: viewModel, tab: tab, openSheet: openSheet)
                 } else {
-                    BrowsingPageView(tab: tab, sniffer: tab.sniffer, openSheet: openSheet)
+                    BrowsingPageView(viewModel: viewModel, tab: tab, sniffer: tab.sniffer, openSheet: openSheet)
                 }
                 BottomToolbarView(viewModel: viewModel, tab: tab, openSheet: openSheet)
             }
@@ -479,6 +484,7 @@ struct AddCustomLinkView: View {
 // MARK: - 浏览页
 
 struct BrowsingPageView: View {
+    @ObservedObject var viewModel: BrowserViewModel
     @ObservedObject var tab: BrowserTab
     @ObservedObject var sniffer: SnifferStore
     let openSheet: (BrowserSheet) -> Void
@@ -510,10 +516,6 @@ struct BrowsingPageView: View {
             if let pending = tab.pendingRedirect {
                 redirectPromptView(pending)
             }
-        }
-        // 自定义播放器：点网页视频后弹插件自己的播放页。
-        .sheet(item: $tab.customPlayerRequest) { request in
-            RemoteVideoPlayerSheet(request: request)
         }
         // 一次性提示（翻译失败、自定义播放器解析不了等）。
         .alert("提示", isPresented: Binding(
@@ -607,18 +609,30 @@ struct BrowsingPageView: View {
                         .foregroundColor(.purple)
                         .clipShape(Capsule())
                 }
-                Button(action: startAddressEdit) {
-                    Text(tab.pageTitle.isEmpty ? (tab.currentURL?.absoluteString ?? "新标签页") : tab.pageTitle)
-                        .font(.subheadline)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity)
-                        .background(Color.secondary.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.4), lineWidth: 1))
+                // 网址胶囊：点标题编辑地址；自定义播放器开且本页嗅到视频时，
+                // 胶囊右侧出现播放按钮（v1.5.0），点一下视频以悬浮窗弹出。
+                HStack(spacing: 6) {
+                    Button(action: startAddressEdit) {
+                        Text(tab.pageTitle.isEmpty ? (tab.currentURL?.absoluteString ?? "新标签页") : tab.pageTitle)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity)
+                    }
+                    if viewModel.customPlayerEnabled && !sniffer.videos.isEmpty {
+                        Button(action: { tab.openFloatingPlayer() }) {
+                            Image(systemName: "play.rectangle.fill")
+                                .font(.title3)
+                                .foregroundColor(.accentColor)
+                        }
+                        .accessibilityLabel("悬浮窗播放视频")
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.secondary.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.4), lineWidth: 1))
 
                 Button(action: { tab.reload() }) {
                     Image(systemName: "arrow.clockwise")
