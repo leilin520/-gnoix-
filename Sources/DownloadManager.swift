@@ -221,7 +221,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 if let referer {
                     headers["Referer"] = referer.absoluteString
                 }
-                options[AVURLAssetHTTPHeaderFieldsKey] = headers
+                options["AVURLAssetHTTPHeaderFieldsKey"] = headers
 
                 let asset = AVURLAsset(url: video.url, options: options)
                 let playable = try await asset.load(.isPlayable)
