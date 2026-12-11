@@ -56,6 +56,17 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     private var progressObservation: NSKeyValueObservation?
     /// WebView 是否已经创建（首页标签在真正导航前不建 WebView；dispose 时不要为此特地创建一个）。
     private var webViewCreated = false
+    /// 本次“从主页出发”浏览的回退边界（v1.3.1）：离开主页后的第一个页面
+    /// 提交时，backList 里已有的条数。回主页不会清 WKWebView 的
+    /// back-forward 列表（旧页面还留在 backList 里），只看 canGoBack 的话，
+    /// 从新会话的第一个页面再回退会退回上一次会话的页面（用户实测：
+    /// 页面5→主页→页面1→2→3，回退到页面1后再回退退到了页面5）。
+    /// 所以回退只允许退到边界为止：backList 条数 > 边界才 goBack，
+    /// 等于边界（正站在本次会话的第一个页面）就回主页。
+    /// nil = 本次会话还没提交过（刚离开主页/已回主页），回退直接回主页。
+    private var homeBoundaryBackCount: Int?
+    /// 已从主页发起导航、等第一个页面提交时记录边界。
+    private var pendingHomeBoundaryCapture = false
 
     /// 持有 WKWebView：标签切换不重建 WebView，浏览状态不丢。
     /// 懒创建：首页标签在真正导航前不建 WebView。
@@ -103,6 +114,14 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     // MARK: - 导航
 
     func load(_ url: URL) {
+        // 从主页出发：作废上一次会话的边界，等这次第一个页面提交时重新记录
+        // （backList 已随上次浏览变长，不重记就会又退回旧页面）。
+        // 浏览中经地址栏/书签/历史跳转不算新会话，边界保持不变，
+        // 回退仍能回到跳转前的页面。
+        if isShowingHome {
+            homeBoundaryBackCount = nil
+            pendingHomeBoundaryCapture = true
+        }
         isShowingHome = false
         webView.load(URLRequest(url: url))
     }
@@ -111,10 +130,13 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     func goForward() { webView.goForward() }
     func reload() { webView.reload() }
 
-    /// 回退一页；已在从主页打开的第一个页面（无后退历史）时直接回主页。
-    /// 顶栏返回箭头与左缘右滑共用（v1.3.0：返回箭头在第一页也可点，语义同右滑）。
+    /// 回退一页；已在从主页打开的第一个页面时直接回主页，不跨过主页边界
+    /// 退回上一次会话的页面（v1.3.1 边界判断，见 homeBoundaryBackCount）。
+    /// 顶栏返回箭头与左缘右滑共用。
     func goBackOrHome() {
-        if webView.canGoBack {
+        if let boundary = homeBoundaryBackCount,
+           webView.canGoBack,
+           webView.backForwardList.backList.count > boundary {
             webView.goBack()
         } else {
             goHome()
@@ -122,8 +144,12 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     }
 
     /// 回到首页（显示首页界面；已加载的页面保留在后台，再导航会复用同一个 WebView）。
+    /// 同时清掉本次会话的回退边界：下次从主页出发时重新记录，
+    /// 旧边界不能套用到新会话（否则又会退回更早的页面）。
     func goHome() {
         isShowingHome = true
+        homeBoundaryBackCount = nil
+        pendingHomeBoundaryCapture = false
     }
 
     /// 地址栏提交：像网址就直访，否则按当前搜索引擎搜索。
@@ -203,6 +229,15 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         isLoading = true
         isShowingHome = false
+        // 本次会话的第一个页面提交：此刻 backList 里全是主页之前的旧页面，
+        // 条数即回退边界（例：页面5→主页→页面1 提交时 backList=[页面5]，
+        // 边界=1；退到页面1 时条数=1，不再 goBack，直接回主页）。
+        // 服务端重定向一般被 WKWebView 折叠成一条，不影响边界；
+        // 页面内 JS 跳转会多一条历史，回退时多退一步，属可接受。
+        if pendingHomeBoundaryCapture {
+            homeBoundaryBackCount = webView.backForwardList.backList.count
+            pendingHomeBoundaryCapture = false
+        }
         syncNavigationState()
     }
 
