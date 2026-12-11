@@ -51,6 +51,11 @@ targets:
     type: framework
     platform: iOS
     deploymentTarget: "16.0"
+    # 明确给出 Info.plist：不写的话 xcodegen 生成的工程不会给 framework
+    # 生成 Info.plist，编出来的 .framework 里就没有它，验证步骤会失败，
+    # 宿主加载时也可能因为读不到 bundle 信息而出问题。
+    info:
+      path: Info.plist
     sources:
       - Sources
     dependencies:
