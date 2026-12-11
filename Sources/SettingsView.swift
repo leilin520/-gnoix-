@@ -58,7 +58,7 @@ struct SettingsView: View {
                 .onChange(of: qualityHigh) { newValue in
                     applyQuality(newValue)
                 }
-                Text("仅对 m3u8（HLS）转码导出有效：最高画质用最高码率重编码，省流量用中等码率。直链 MP4 下载不受影响。")
+                Text("仅对 m3u8（HLS）有效：最高画质用最高码率 variant 并最高码率转码，省流量用最低码率 variant 并中等码率转码。直链 MP4 下载不受影响。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

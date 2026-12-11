@@ -245,7 +245,7 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
     /// 从本标签的 WKWebView 取 Cookie，交给共享的下载器。
     func download(_ video: SniffedVideo) {
-        guard let owner else { return }
+        guard owner != nil else { return }
         let referer = currentURL
         let title = pageTitle
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in

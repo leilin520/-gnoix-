@@ -589,12 +589,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
         }
-        do {
-            try await exporter.export()
-        } catch {
-            poll.cancel()
-            throw error
-        }
+        // export() 本身不抛错（Xcode 16.4 / iOS 18.5 SDK）：失败看下面的 status，
+        // 不需要 do/catch（写 try 会报 "no calls to throwing functions" 警告）。
+        await exporter.export()
         poll.cancel()
         guard exporter.status == .completed else {
             throw exporter.error ?? DownloadError.exportUnavailable
@@ -607,6 +604,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         guard key.count == 16, iv.count == 16 else { return nil }
         var output = Data(count: data.count + kCCBlockSizeAES128)
         var outputLength: Int = 0
+        // 先把容量拷到局部变量：在 withUnsafeMutableBytes 闭包里再读 output.count，
+        // 会和闭包持有的独占访问冲突（overlapping accesses），编译报错。
+        let outputCapacity = output.count
         let status = output.withUnsafeMutableBytes { outputPtr in
             data.withUnsafeBytes { dataPtr in
                 key.withUnsafeBytes { keyPtr in
@@ -618,7 +618,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                             keyPtr.baseAddress, key.count,
                             ivPtr.baseAddress,
                             dataPtr.baseAddress, data.count,
-                            outputPtr.baseAddress, output.count,
+                            outputPtr.baseAddress, outputCapacity,
                             &outputLength
                         )
                     }
