@@ -1,1 +1,85 @@
+# 在 GitHub Actions 的免费 macOS 云主机上编译嗅探浏览器插件
+#
+# 触发方式：手动（Actions 页面点 Run workflow）。不设 push 自动触发，
+# 避免每次推送都烧掉 macOS 分钟数。
+# 免费额度：GitHub 免费账号每月 2000 分钟 Actions，macOS 主机按 10 倍计费
+# （约合每月 200 分钟 macOS 时间）；编一次 framework 只要几分钟，够用。
+# 注意：macos-14 镜像已于 2026-11-02 退役，这里用 macos-15（自带 Xcode 16.0~16.4，
+# 默认 16.4）。不要改回 macos-14，否则任务直接排不上队。
+
+name: Build VideoSnifferBrowser plugin
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode 16
+        run: |
+          # macos-15 自带多个 Xcode 16（16.0~16.4），取最新一个；
+          # 找不到带小版本号的就退回 Xcode_16.app（16.0），再找不到就保持默认。
+          # 注意不要用 sort -V：macOS 自带 sort 不支持 -V。
+          XCODE_APP=$(ls -d /Applications/Xcode_16.[0-9]*.app 2>/dev/null | tail -n 1)
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP=$(ls -d /Applications/Xcode_16.app 2>/dev/null | head -n 1)
+          fi
+          if [ -n "$XCODE_APP" ]; then
+            echo "Selecting $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP"
+          else
+            echo "No Xcode 16 found, keeping the runner default"
+          fi
+          xcodebuild -version
+
+      - name: Clone Gnoix (PluginKit sources)
+        run: git clone --depth 1 https://github.com/oilycn/Gnoix.git Gnoix
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build framework (generic iOS device, unsigned)
+        run: |
+          xcodebuild -project VideoSnifferBrowser.xcodeproj \
+            -scheme VideoSnifferBrowser \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Verify framework
+        run: |
+          FW=DerivedData/Build/Products/Release-iphoneos/VideoSnifferBrowser.framework
+          test -f "$FW/VideoSnifferBrowser" || { echo "framework binary missing"; exit 1; }
+          test -f "$FW/Info.plist" || { echo "framework Info.plist missing"; exit 1; }
+          echo "--- architectures ---"
+          lipo -info "$FW/VideoSnifferBrowser"
+          echo "--- linked libraries ---"
+          otool -L "$FW/VideoSnifferBrowser"
+
+      - name: Package .gnoixplugin
+        run: |
+          rm -rf VideoSnifferBrowser.gnoixplugin
+          mkdir VideoSnifferBrowser.gnoixplugin
+          cp -R DerivedData/Build/Products/Release-iphoneos/VideoSnifferBrowser.framework VideoSnifferBrowser.gnoixplugin/
+          cp manifest.json VideoSnifferBrowser.gnoixplugin/
+          echo "--- package contents ---"
+          ls -R VideoSnifferBrowser.gnoixplugin
+          ditto -c -k --keepParent VideoSnifferBrowser.gnoixplugin VideoSnifferBrowser.gnoixplugin.zip
+          ls -lh VideoSnifferBrowser.gnoixplugin.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoSnifferBrowser.gnoixplugin
+          path: VideoSnifferBrowser.gnoixplugin.zip
 
