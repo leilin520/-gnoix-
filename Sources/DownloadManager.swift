@@ -221,6 +221,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 if let referer {
                     headers["Referer"] = referer.absoluteString
                 }
+                // AVURLAssetHTTPHeaderFieldsKey 在 SDK 里没有公开的 Swift 常量
+                //（AVFoundation 只按名字认它），所以这里用字符串字面量。
                 options["AVURLAssetHTTPHeaderFieldsKey"] = headers
 
                 let asset = AVURLAsset(url: video.url, options: options)

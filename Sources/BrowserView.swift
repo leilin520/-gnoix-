@@ -2,81 +2,182 @@
 //  BrowserView.swift
 //  VideoSnifferBrowser
 //
-//  模块根视图：地址栏 + 搜索引擎菜单 + WKWebView + 底部工具栏。
-//  嗅探列表与下载管理以 Sheet 形式打开。
+//  模块根视图（v1.1.0）：
+//    - 首页：大搜索栏（搜索引擎徽标 + 粘贴前往）+ 自定义常用网址 + 书签/历史/文件快捷入口，
+//      支持自定义背景图（全屏 + 遮罩）。
+//    - 浏览页：顶部导航条（返回 / 标签切换 / 标题胶囊 / 首页 / 标签数）+ WKWebView，
+//      嗅到视频时出现“发现 N 个视频”入口。
+//    - 底部工具栏（首页与浏览页共用）：标签数 / 菜单 / 刷新 / 设置。
+//    - 标签切换器、菜单、书签、历史、文件、嗅探列表、设置均以 Sheet 打开。
+//
+//  注意：
+//  - 搜索引擎徽标是文字徽章（字母/汉字 + 品牌色），不是官方 Logo 图（插件不带图片资源）。
+//  - 搜索栏右侧的取景框图标是“粘贴并前往”（读剪贴板里的网址/关键词直接打开），
+//    不是相机扫码：插件契约没有相机能力，不可加相机。
+//  - 底部刷新按钮在首页时不可用（首页没有页面可刷新）。
 //
 
 import SwiftUI
 import Foundation
+import UIKit
+
+// MARK: - Sheet 种类
+
+enum BrowserSheet: Identifiable {
+    case tabs
+    case menu
+    case settings
+    case bookmarks
+    case history
+    case files
+    case sniffer
+    case addLink
+
+    var id: Self { self }
+}
+
+// MARK: - 根视图
 
 struct BrowserView: View {
     @ObservedObject var viewModel: BrowserViewModel
 
-    @State private var inputText: String = ""
-    @State private var showSniffer = false
-    @State private var showDownloads = false
+    @State private var activeSheet: BrowserSheet?
 
     var body: some View {
-        VStack(spacing: 0) {
-            addressBar
-            if viewModel.isLoading {
-                ProgressView(value: viewModel.loadProgress)
-                    .progressViewStyle(.linear)
+        Group {
+            if let tab = viewModel.selectedTab {
+                TabContentView(tab: tab, viewModel: viewModel) { sheet in
+                    activeSheet = sheet
+                }
+            } else {
+                // 正常流程 tabs 永不为空；这里只是兜底，避免空白。
+                Color.clear
             }
-            WebViewContainer(webView: viewModel.webView)
-            bottomBar
         }
-        .onAppear {
-            if inputText.isEmpty {
-                inputText = viewModel.addressText
-            }
-            viewModel.loadInitialPageIfNeeded()
-        }
-        .onChange(of: viewModel.addressText) { newValue in
-            // 导航完成后把地址栏同步为当前网址（输入时 addressText 不变，不会打断打字）
-            inputText = newValue
-        }
-        .sheet(isPresented: $showSniffer) {
-            SnifferPanelView(viewModel: viewModel)
-        }
-        .sheet(isPresented: $showDownloads) {
-            DownloadsView(downloads: viewModel.downloads)
+        .sheet(item: $activeSheet) { sheet in
+            sheetView(for: sheet)
         }
     }
 
-    // MARK: - 地址栏
-
-    private var addressBar: some View {
-        HStack(spacing: 8) {
-            Button(action: { viewModel.goBack() }) {
-                Image(systemName: "chevron.left")
+    @ViewBuilder
+    private func sheetView(for sheet: BrowserSheet) -> some View {
+        switch sheet {
+        case .tabs:
+            TabSwitcherView(viewModel: viewModel)
+        case .menu:
+            if let tab = viewModel.selectedTab {
+                MenuSheetView(viewModel: viewModel, tab: tab, sniffer: tab.sniffer)
             }
-            .disabled(!viewModel.canGoBack)
-
-            Button(action: { viewModel.goForward() }) {
-                Image(systemName: "chevron.right")
+        case .settings:
+            SettingsView(context: viewModel.context, viewModel: viewModel)
+        case .bookmarks:
+            BookmarksView(viewModel: viewModel, bookmarks: viewModel.bookmarks)
+        case .history:
+            HistoryView(viewModel: viewModel, history: viewModel.history)
+        case .files:
+            FilesView(downloads: viewModel.downloads)
+        case .sniffer:
+            if let tab = viewModel.selectedTab {
+                SnifferPanelView(tab: tab, sniffer: tab.sniffer)
             }
-            .disabled(!viewModel.canGoForward)
+        case .addLink:
+            AddCustomLinkView(viewModel: viewModel)
+        }
+    }
+}
 
-            Button(action: { viewModel.reload() }) {
-                Image(systemName: "arrow.clockwise")
+// MARK: - 标签内容区（背景 + 首页/浏览页 + 底部工具栏）
+
+struct TabContentView: View {
+    @ObservedObject var tab: BrowserTab
+    @ObservedObject var viewModel: BrowserViewModel
+    let openSheet: (BrowserSheet) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            // 首页自定义背景：全屏铺满 + 遮罩（只在首页且设了背景时出现）。
+            if tab.isShowingHome, let bg = viewModel.backgroundImage {
+                GeometryReader { geo in
+                    Image(uiImage: bg)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                }
+                .ignoresSafeArea()
+                Color.black.opacity(colorScheme == .dark ? 0.35 : 0.15)
+                    .ignoresSafeArea()
             }
 
-            TextField("输入网址或关键词", text: $inputText)
-                .textFieldStyle(.roundedBorder)
+            VStack(spacing: 0) {
+                if tab.isShowingHome {
+                    HomePageView(viewModel: viewModel, tab: tab, openSheet: openSheet)
+                } else {
+                    BrowsingPageView(viewModel: viewModel, tab: tab, sniffer: tab.sniffer, openSheet: openSheet)
+                }
+                BottomToolbarView(viewModel: viewModel, tab: tab, openSheet: openSheet)
+            }
+        }
+    }
+}
+
+// MARK: - 首页
+
+struct HomePageView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @ObservedObject var tab: BrowserTab
+    let openSheet: (BrowserSheet) -> Void
+
+    @State private var inputText: String = ""
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                searchBar
+                    .padding(.horizontal, 20)
+                    .padding(.top, 24)
+
+                CustomLinksSectionView(viewModel: viewModel, customLinks: viewModel.customLinks, openSheet: openSheet)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 28)
+
+                shortcutsRow
+                    .padding(.top, 32)
+                    .padding(.bottom, 24)
+            }
+        }
+    }
+
+    // MARK: 大搜索栏
+
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            engineLogoMenu
+            TextField("输入关键字或网址", text: $inputText)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
                 .keyboardType(.webSearch)
-                .onSubmit { viewModel.goToInput(inputText) }
-
-            engineMenu
+                .focused($searchFocused)
+                .onSubmit { submitSearch() }
+            Button(action: pasteAndGo) {
+                Image(systemName: "viewfinder")
+                    .font(.title3)
+                    .foregroundColor(.secondary)
+            }
+            .accessibilityLabel("粘贴并前往")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 14)
+        .frame(height: 52)
+        .background(Color(.systemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.6), lineWidth: 1.5))
     }
 
-    /// 搜索引擎菜单：当前选中项打勾；切换后立即写偏好。
-    private var engineMenu: some View {
+    /// 搜索引擎徽标（文字徽章）+ 切换菜单。徽标是字母/汉字 + 品牌色，不是官方 Logo 图。
+    private var engineLogoMenu: some View {
         Menu {
             ForEach(SearchEngine.allCases) { engine in
                 Button(action: { viewModel.selectEngine(engine) }) {
@@ -87,123 +188,643 @@ struct BrowserView: View {
                 }
             }
         } label: {
-            Text(viewModel.selectedEngine.displayName)
-                .font(.subheadline)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .background(Color.secondary.opacity(0.15))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+            engineBadge(for: viewModel.selectedEngine)
         }
     }
 
-    // MARK: - 底部工具栏
+    private func engineBadge(for engine: SearchEngine) -> some View {
+        let (letter, color) = Self.badgeStyle(for: engine)
+        return Text(letter)
+            .font(.subheadline.bold())
+            .foregroundColor(.white)
+            .frame(width: 32, height: 32)
+            .background(color)
+            .clipShape(Circle())
+    }
 
-    private var bottomBar: some View {
-        HStack {
-            Button(action: { showSniffer = true }) {
-                Label("嗅探（\(viewModel.sniffer.videos.count)）", systemImage: "video.badge.plus")
+    /// 各搜索引擎的徽章文字与品牌色。
+    private static func badgeStyle(for engine: SearchEngine) -> (String, Color) {
+        switch engine {
+        case .bing: return ("b", Color(red: 0.0, green: 0.47, blue: 0.85))
+        case .baidu: return ("百", Color(red: 0.15, green: 0.35, blue: 0.95))
+        case .google: return ("G", Color(red: 0.26, green: 0.52, blue: 0.96))
+        case .sogou: return ("搜", Color(red: 0.95, green: 0.45, blue: 0.1))
+        case .so360: return ("360", Color(red: 0.1, green: 0.65, blue: 0.3))
+        }
+    }
+
+    private func submitSearch() {
+        let text = inputText
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        tab.goToInput(text)
+        inputText = ""
+    }
+
+    /// 粘贴并前往：读剪贴板里的文字，像网址就直访，否则按当前搜索引擎搜索。
+    /// 剪贴板为空或不是文字时什么都不做。注意：读剪贴板时 iOS 会显示粘贴提示横幅。
+    private func pasteAndGo() {
+        guard let text = UIPasteboard.general.string,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        tab.goToInput(text)
+    }
+
+    // MARK: 书签 / 历史 / 文件 快捷入口
+
+    private var shortcutsRow: some View {
+        HStack(spacing: 0) {
+            shortcutButton(title: "书签", systemImage: "book.fill", circleColor: .blue, iconColor: .white) {
+                openSheet(.bookmarks)
             }
-
             Spacer()
-
-            Button(action: { showDownloads = true }) {
-                Label("下载管理（\(activeDownloadCount)）", systemImage: "arrow.down.circle")
+            shortcutButton(title: "历史", systemImage: "clock.fill", circleColor: Color(.systemGray5), iconColor: .primary) {
+                openSheet(.history)
+            }
+            Spacer()
+            shortcutButton(title: "文件", systemImage: "arrow.down.to.line", circleColor: .blue, iconColor: .white) {
+                openSheet(.files)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.secondary.opacity(0.08))
+        .padding(.horizontal, 48)
     }
 
-    private var activeDownloadCount: Int {
-        viewModel.downloads.tasks.filter { $0.state == .downloading || $0.state == .converting }.count
+    private func shortcutButton(title: String, systemImage: String, circleColor: Color, iconColor: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.title2)
+                    .foregroundColor(iconColor)
+                    .frame(width: 56, height: 56)
+                    .background(circleColor)
+                    .clipShape(Circle())
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundColor(.primary)
+            }
+        }
     }
 }
 
-// MARK: - 嗅探列表
+// MARK: - 自定义常用网址
 
-struct SnifferPanelView: View {
+struct CustomLinksSectionView: View {
     @ObservedObject var viewModel: BrowserViewModel
+    @ObservedObject var customLinks: CustomLinksStore
+    let openSheet: (BrowserSheet) -> Void
+
+    @State private var linkToDelete: CustomLink?
+    @State private var showDeleteConfirm = false
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
 
     var body: some View {
-        NavigationView {
-            List {
-                if viewModel.sniffer.videos.isEmpty {
-                    Text("还没有嗅探到视频。打开一个视频页面，等页面加载完会自动嗅探，也可以点右上角“重新嗅探”。")
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(viewModel.sniffer.videos) { video in
-                        SnifferRowView(video: video) {
-                            viewModel.download(video)
-                        }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("常用网址")
+                .font(.subheadline.bold())
+                .foregroundColor(.secondary)
+            LazyVGrid(columns: columns, spacing: 16) {
+                ForEach(customLinks.items) { link in
+                    customLinkTile(link)
+                }
+                addTile
+            }
+        }
+        .confirmationDialog("删除这个快捷方式？", isPresented: $showDeleteConfirm, presenting: linkToDelete) { link in
+            Button("删除", role: .destructive) { viewModel.customLinks.remove(link) }
+            Button("取消", role: .cancel) {}
+        } message: { link in
+            Text(link.name)
+        }
+    }
+
+    /// 快捷方式瓷贴：通用地球图标 + 名字（不联网取 favicon）。
+    /// 点按在新标签页打开；长按删除（弹确认）。
+    private func customLinkTile(_ link: CustomLink) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: "globe")
+                .font(.title2)
+                .foregroundColor(.white)
+                .frame(width: 52, height: 52)
+                .background(Color.blue)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            Text(link.name)
+                .font(.caption)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .frame(maxWidth: .infinity)
+        .onTapGesture { viewModel.openCustomLink(link) }
+        .onLongPressGesture {
+            linkToDelete = link
+            showDeleteConfirm = true
+        }
+    }
+
+    private var addTile: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "plus")
+                .font(.title2)
+                .foregroundColor(.secondary)
+                .frame(width: 52, height: 52)
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.secondary.opacity(0.5), lineWidth: 1.5))
+            Text("添加")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .onTapGesture { openSheet(.addLink) }
+    }
+}
+
+// MARK: - 添加自定义网址
+
+struct AddCustomLinkView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var nameText: String = ""
+    @State private var urlText: String = ""
+    @State private var errorMessage: String = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("名字（可空，默认用域名）", text: $nameText)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    TextField("网址（例如 example.com）", text: $urlText)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .keyboardType(.URL)
+                }
+                if !errorMessage.isEmpty {
+                    Section {
+                        Text(errorMessage)
+                            .foregroundColor(.red)
+                            .font(.callout)
                     }
                 }
-            }
-            .navigationTitle("嗅探到的视频")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("清空") { viewModel.sniffer.clear() }
-                        .disabled(viewModel.sniffer.videos.isEmpty)
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("重新嗅探") { viewModel.rescanCurrentPage() }
-                }
-            }
-        }
-    }
-}
-
-struct SnifferRowView: View {
-    let video: SniffedVideo
-    let onDownload: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(video.kind.badge)
-                    .font(.caption.bold())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(video.kind.isHLS ? Color.orange.opacity(0.2) : Color.green.opacity(0.2))
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                if let size = video.sizeHint {
-                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                Section {
+                    Text("保存后快捷方式会出现在首页“常用网址”里；点开它会在新标签页打开。长按快捷方式可以删除。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
-                Text(video.foundAt, style: .time)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
             }
-            Text(video.url.absoluteString)
-                .font(.footnote)
-                .lineLimit(2)
-            if video.kind.isHLS {
-                Text("HLS 流：下载时转码为 MP4")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            .navigationTitle("添加常用网址")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("保存") { save() }
+                        .bold()
+                }
             }
-            Button(action: onDownload) {
-                Label("下载为 MP4", systemImage: "arrow.down.to.line")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
-        .padding(.vertical, 4)
+    }
+
+    private func save() {
+        guard let url = CustomLinksStore.normalizedURL(from: urlText) else {
+            errorMessage = "网址不对：请输入像 example.com 或 https://example.com 这样的地址。"
+            return
+        }
+        let name = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = name.isEmpty ? (url.host ?? url.absoluteString) : name
+        if viewModel.customLinks.contains(url: url) {
+            errorMessage = "这个网址已经添加过了。"
+            return
+        }
+        if !viewModel.customLinks.add(name: displayName, url: url) {
+            errorMessage = "添加失败：可能已达到 24 个上限。"
+            return
+        }
+        dismiss()
     }
 }
 
-// MARK: - 下载管理
+// MARK: - 浏览页
 
-struct DownloadsView: View {
+struct BrowsingPageView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @ObservedObject var tab: BrowserTab
+    @ObservedObject var sniffer: SnifferStore
+    let openSheet: (BrowserSheet) -> Void
+
+    @State private var isEditingAddress = false
+    @State private var addressInput = ""
+    @FocusState private var addressFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            navBar
+            if tab.isLoading {
+                ProgressView(value: tab.loadProgress)
+                    .progressViewStyle(.linear)
+            }
+            WebViewContainer(webView: tab.webView)
+                .id(tab.id)
+            if !sniffer.videos.isEmpty {
+                snifferPill
+            }
+        }
+    }
+
+    // MARK: 顶部导航条（多页面时）
+
+    private var navBar: some View {
+        HStack(spacing: 12) {
+            Button(action: { tab.goBack() }) {
+                Image(systemName: "chevron.left")
+                    .font(.title3)
+            }
+            .disabled(!tab.canGoBack)
+
+            Button(action: { openSheet(.tabs) }) {
+                Image(systemName: "square.grid.2x2")
+                    .font(.title3)
+            }
+
+            if isEditingAddress {
+                TextField("输入网址或关键词", text: $addressInput)
+                    .textFieldStyle(.roundedBorder)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .keyboardType(.webSearch)
+                    .focused($addressFocused)
+                    .onSubmit { commitAddressEdit() }
+                    .onAppear { addressFocused = true }
+                Button("取消") { isEditingAddress = false }
+                    .font(.subheadline)
+            } else {
+                Button(action: startAddressEdit) {
+                    Text(tab.pageTitle.isEmpty ? (tab.currentURL?.absoluteString ?? "新标签页") : tab.pageTitle)
+                        .font(.subheadline)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.4), lineWidth: 1))
+                }
+            }
+
+            Button(action: { tab.goHome() }) {
+                Image(systemName: "house")
+                    .font(.title3)
+            }
+
+            TabCountButton(count: viewModel.tabs.count) { openSheet(.tabs) }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func startAddressEdit() {
+        addressInput = tab.currentURL?.absoluteString ?? ""
+        isEditingAddress = true
+    }
+
+    private func commitAddressEdit() {
+        isEditingAddress = false
+        tab.goToInput(addressInput)
+    }
+
+    // MARK: 嗅探入口
+
+    private var snifferPill: some View {
+        Button(action: { openSheet(.sniffer) }) {
+            Label("发现 \(sniffer.videos.count) 个视频", systemImage: "video.badge.plus")
+                .font(.subheadline.bold())
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.accentColor)
+                .foregroundColor(.white)
+                .clipShape(Capsule())
+        }
+        .padding(.vertical, 8)
+    }
+}
+
+// MARK: - 底部工具栏（首页与浏览页共用）
+
+struct BottomToolbarView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @ObservedObject var tab: BrowserTab
+    let openSheet: (BrowserSheet) -> Void
+
+    var body: some View {
+        HStack {
+            TabCountButton(count: viewModel.tabs.count) { openSheet(.tabs) }
+            Spacer()
+            Button(action: { openSheet(.menu) }) {
+                Image(systemName: "list.bullet")
+                    .font(.title2)
+            }
+            Spacer()
+            Button(action: { tab.reload() }) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.title2)
+            }
+            .disabled(tab.isShowingHome)
+            Spacer()
+            Button(action: { openSheet(.settings) }) {
+                Image(systemName: "person")
+                    .font(.title2)
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+    }
+}
+
+/// 标签数按钮：圆角方框里显示打开的标签数。
+struct TabCountButton: View {
+    let count: Int
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text("\(count)")
+                .font(.subheadline.bold())
+                .frame(width: 30, height: 30)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.6), lineWidth: 1.5))
+        }
+    }
+}
+
+// MARK: - 标签切换器
+
+struct TabSwitcherView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    private let columns = [GridItem(.flexible()), GridItem(.flexible())]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 12) {
+                    ForEach(viewModel.tabs) { tab in
+                        TabCardView(
+                            tab: tab,
+                            isSelected: tab.id == viewModel.selectedTabID,
+                            onSelect: {
+                                viewModel.selectTab(tab)
+                                dismiss()
+                            },
+                            onClose: {
+                                viewModel.closeTab(tab)
+                            }
+                        )
+                    }
+                    newTabCard
+                }
+                .padding()
+            }
+            .navigationTitle("标签页（\(viewModel.tabs.count)）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("新建") {
+                        _ = viewModel.newTab()
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var newTabCard: some View {
+        Button(action: {
+            _ = viewModel.newTab()
+            dismiss()
+        }) {
+            VStack(spacing: 8) {
+                Image(systemName: "plus")
+                    .font(.title2)
+                Text("新建标签页")
+                    .font(.subheadline)
+            }
+            .frame(maxWidth: .infinity, minHeight: 100)
+            .background(Color.secondary.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+}
+
+struct TabCardView: View {
+    @ObservedObject var tab: BrowserTab
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(tab.displayTitle)
+                    .font(.subheadline.bold())
+                    .lineLimit(1)
+                Text(tab.currentURL?.absoluteString ?? (tab.isShowingHome ? "起始页" : ""))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                Spacer()
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: 100, alignment: .topLeading)
+            .background(Color.secondary.opacity(isSelected ? 0.18 : 0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color.accentColor, lineWidth: isSelected ? 2 : 0)
+            )
+        }
+        .buttonStyle(.plain)
+        .overlay(alignment: .topTrailing) {
+            Button(action: onClose) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+            .padding(6)
+        }
+    }
+}
+
+// MARK: - 菜单
+
+struct MenuSheetView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @ObservedObject var tab: BrowserTab
+    @ObservedObject var sniffer: SnifferStore
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button(action: {
+                        _ = viewModel.bookmarkCurrentPage()
+                        dismiss()
+                    }) {
+                        Label(
+                            isBookmarked ? "已收藏当前页面" : "收藏当前页面",
+                            systemImage: isBookmarked ? "bookmark.fill" : "bookmark"
+                        )
+                    }
+                    .disabled(!canBookmark)
+                    NavigationLink(destination: SnifferPanelView(tab: tab, sniffer: sniffer)) {
+                        Label("嗅探到的视频（\(sniffer.videos.count)）", systemImage: "video.badge.plus")
+                    }
+                }
+                Section {
+                    NavigationLink(destination: BookmarksView(viewModel: viewModel, bookmarks: viewModel.bookmarks)) {
+                        Label("书签", systemImage: "bookmark")
+                    }
+                    NavigationLink(destination: HistoryView(viewModel: viewModel, history: viewModel.history)) {
+                        Label("历史", systemImage: "clock")
+                    }
+                    NavigationLink(destination: FilesView(downloads: viewModel.downloads)) {
+                        Label("文件", systemImage: "folder")
+                    }
+                }
+                Section {
+                    NavigationLink(destination: SettingsView(context: viewModel.context, viewModel: viewModel)) {
+                        Label("设置", systemImage: "gear")
+                    }
+                }
+            }
+            .navigationTitle("菜单")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var canBookmark: Bool {
+        guard let url = tab.currentURL, let scheme = url.scheme else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
+    private var isBookmarked: Bool {
+        guard let url = tab.currentURL else { return false }
+        return viewModel.bookmarks.contains(url: url)
+    }
+}
+
+// MARK: - 书签
+
+struct BookmarksView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @ObservedObject var bookmarks: BookmarksStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        List {
+            if bookmarks.items.isEmpty {
+                Text("还没有收藏。打开一个页面，在菜单里点“收藏当前页面”即可收藏。")
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(bookmarks.items) { bookmark in
+                    Button(action: {
+                        viewModel.openURLInSelectedTab(bookmark.url)
+                        dismiss()
+                    }) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(bookmark.title)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Text(bookmark.url.absoluteString)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .onDelete(perform: delete)
+            }
+        }
+        .navigationTitle("书签")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func delete(at offsets: IndexSet) {
+        for index in offsets {
+            bookmarks.remove(bookmarks.items[index])
+        }
+    }
+}
+
+// MARK: - 历史
+
+struct HistoryView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @ObservedObject var history: HistoryStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var showClearConfirm = false
+
+    var body: some View {
+        List {
+            if history.items.isEmpty {
+                Text("还没有浏览历史。")
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(history.items) { entry in
+                    Button(action: {
+                        viewModel.openURLInSelectedTab(entry.url)
+                        dismiss()
+                    }) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.title)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Text("\(entry.url.absoluteString) · \(entry.visitedAt, style: .date) \(entry.visitedAt, style: .time)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .onDelete(perform: delete)
+            }
+        }
+        .navigationTitle("历史")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("清空") { showClearConfirm = true }
+                    .disabled(history.items.isEmpty)
+            }
+        }
+        .confirmationDialog("清空全部浏览历史？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button("清空", role: .destructive) { history.clear() }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func delete(at offsets: IndexSet) {
+        for index in offsets {
+            history.remove(history.items[index])
+        }
+    }
+}
+
+// MARK: - 文件（下载管理）
+
+struct FilesView: View {
     @ObservedObject var downloads: DownloadManager
 
     @State private var files: [DownloadedFile] = []
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 if !downloads.tasks.isEmpty {
                     Section("下载任务") {
@@ -229,7 +850,7 @@ struct DownloadsView: View {
                     }
                 }
             }
-            .navigationTitle("下载管理")
+            .navigationTitle("文件")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { reloadFiles() }
             .onChange(of: downloads.tasks.count) { _ in reloadFiles() }
@@ -308,5 +929,81 @@ struct DownloadedFileRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+// MARK: - 嗅探列表
+
+struct SnifferPanelView: View {
+    @ObservedObject var tab: BrowserTab
+    @ObservedObject var sniffer: SnifferStore
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if sniffer.videos.isEmpty {
+                    Text("还没有嗅探到视频。打开一个视频页面，等页面加载完会自动嗅探，也可以点右上角“重新嗅探”。")
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(sniffer.videos) { video in
+                        SnifferRowView(video: video) {
+                            tab.download(video)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("嗅探到的视频")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("清空") { sniffer.clear() }
+                        .disabled(sniffer.videos.isEmpty)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("重新嗅探") { tab.rescanCurrentPage() }
+                }
+            }
+        }
+    }
+}
+
+struct SnifferRowView: View {
+    let video: SniffedVideo
+    let onDownload: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(video.kind.badge)
+                    .font(.caption.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(video.kind.isHLS ? Color.orange.opacity(0.2) : Color.green.opacity(0.2))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                if let size = video.sizeHint {
+                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                Text(video.foundAt, style: .time)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+            }
+            Text(video.url.absoluteString)
+                .font(.footnote)
+                .lineLimit(2)
+            if video.kind.isHLS {
+                Text("HLS 流：下载时转码为 MP4")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Button(action: onDownload) {
+                Label("下载为 MP4", systemImage: "arrow.down.to.line")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.vertical, 4)
     }
 }
