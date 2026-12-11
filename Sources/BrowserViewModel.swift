@@ -45,7 +45,9 @@ final class BrowserViewModel: NSObject, ObservableObject {
     }
 
     /// 下载（全部标签共用一个下载器与 Downloads 目录）。
-    let downloads: DownloadManager
+    /// 注意：下载器是全局单例（DownloadManager.shared），不在 ViewModel 的生命周期里：
+    /// v1.1.0 曾因管理器随模块释放而销毁，在途下载以“操作已停止”失败。
+    let downloads: DownloadManager = .shared
     /// 收藏（全部标签共用）。
     let bookmarks: BookmarksStore
     /// 浏览历史（全部标签共用）。
@@ -63,7 +65,8 @@ final class BrowserViewModel: NSObject, ObservableObject {
         self.context = context
         let dataDirectory = context.storage.dataDirectory
         let downloadsDir = dataDirectory.appendingPathComponent("Downloads", isDirectory: true)
-        self.downloads = DownloadManager(downloadsDirectory: downloadsDir, logger: context.logger)
+        // 单例下载器：配置一次即可；模块释放后单例仍在，下载不中断。
+        downloads.configure(downloadsDirectory: downloadsDir, logger: context.logger)
         self.bookmarks = BookmarksStore(fileURL: dataDirectory.appendingPathComponent("bookmarks.json"))
         self.history = HistoryStore(fileURL: dataDirectory.appendingPathComponent("history.json"))
         self.customLinks = CustomLinksStore(fileURL: dataDirectory.appendingPathComponent("customLinks.json"))
@@ -80,6 +83,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
         if let record = context.preferences.string(forKey: Self.prefRecordHistory) {
             recordHistory = record != "off"
         }
+        downloads.downloadQualityHigh = downloadQualityHigh
         downloads.exportPresetName = downloadQualityHigh
             ? AVAssetExportPresetHighestQuality
             : AVAssetExportPresetMediumQuality
@@ -147,10 +151,11 @@ final class BrowserViewModel: NSObject, ObservableObject {
         context.logger.log("默认搜索引擎改为 \(engine.displayName)", level: .info, tag: "VideoSnifferBrowser")
     }
 
-    /// 切换下载画质偏好（同时更新导出预设）。
+    /// 切换下载画质偏好（同时更新导出预设与 HLS variant 选择）。
     func setDownloadQualityHigh(_ high: Bool) {
         downloadQualityHigh = high
         context.preferences.set(high ? "high" : "medium", forKey: Self.prefDownloadQuality)
+        downloads.downloadQualityHigh = high
         downloads.exportPresetName = high
             ? AVAssetExportPresetHighestQuality
             : AVAssetExportPresetMediumQuality

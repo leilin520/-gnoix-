@@ -115,7 +115,7 @@ Gnoix 是否接受未签名插件，**还没验证过，需要你实测**：
 
 ## 版本说明
 
-- 插件 v1.1.0，契约版本 `apiVersion: 1`（与当前 Gnoix 宿主一致）。
+- 插件 v1.2.0，契约版本 `apiVersion: 1`（与当前 Gnoix 宿主一致）。
 - 镜像 `macos-15` 自带 Xcode 16.0~16.4，工作流会自动选最新的一个；
   找不到就用 runner 默认版本，不会写死某个小版本。
 - Kingfisher 用 SPM 引入，版本 `from: 8.5.0`（与宿主 Podfile.lock 锁定的

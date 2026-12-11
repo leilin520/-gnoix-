@@ -149,12 +149,16 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
             }
             guard let json = result as? String,
                   let data = json.data(using: .utf8),
-                  let urls = try? JSONSerialization.jsonObject(with: data) as? [String] else { return }
+                  let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
             let page = self.webView.url
             let title = self.webView.title
-            for raw in urls {
-                guard let url = URL(string: raw) else { continue }
-                if let video = Sniffer.detectByURL(url, page: page, pageTitle: title) {
+            for item in items {
+                guard let raw = item["url"] as? String,
+                      let url = URL(string: raw) else { continue }
+                let rawTitle = (item["title"] as? String ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let videoTitle = rawTitle.isEmpty ? nil : rawTitle
+                if let video = Sniffer.detectByURL(url, page: page, pageTitle: title, videoTitle: videoTitle) {
                     self.sniffer.add(video)
                 }
             }
@@ -267,10 +271,11 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     // MARK: - 注入脚本
 
     /// 拦截页面内 XHR/fetch 发出的视频地址，回传给原生层。
-    /// 只上报像视频的地址，减少消息噪音。
+    /// 只上报像视频的地址，减少消息噪音。分片（.ts/.m4s/.aac）不上报：
+    /// 它们是某个 m3u8 的片段，由 HLS 下载合并，不单独列出。
     private static let xhrHookScript = """
     (function(){
-      function isVideo(u){ return /\\.(mp4|m3u8|mov|m4v|flv|ts|webm|mkv)(\\?|#|$)/i.test(u); }
+      function isVideo(u){ return /\\.(mp4|m3u8|mov|m4v|flv|webm|mkv)(\\?|#|$)/i.test(u); }
       function report(u){
         try {
           var abs = new URL(u, location.href).href;
@@ -294,16 +299,33 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     """
 
     /// 扫描 <video>/<source> 与指向视频文件的 <a> 链接，返回 JSON 数组字符串。
+    /// 每项是 {url, title}：title 取 <video> 的 title/aria-label，取不到就取就近的
+    /// h1/h2（视频页的大标题通常就是视频名），<a> 链接取链接文字；下载命名优先用它。
     private static let videoScanScript = """
     (function(){
+      function textOf(el){ return (el && el.textContent ? el.textContent : '').trim(); }
+      function videoTitle(v){
+        var t = (v.title || v.getAttribute('aria-label') || '').trim();
+        if (t) return t;
+        var p = v.parentElement;
+        while (p) {
+          var h = p.querySelector('h1, h2');
+          if (h) { var ht = textOf(h); if (ht) return ht; }
+          p = p.parentElement;
+        }
+        var h1 = document.querySelector('h1');
+        return h1 ? textOf(h1) : '';
+      }
       var out = [];
+      function push(u, t){ if (u) out.push({url: u, title: t || ''}); }
       document.querySelectorAll('video').forEach(function(v){
-        [v.currentSrc, v.src].forEach(function(s){ if (s) out.push(s); });
-        v.querySelectorAll('source').forEach(function(s){ if (s.src) out.push(s.src); });
+        var t = videoTitle(v);
+        [v.currentSrc, v.src].forEach(function(s){ push(s, t); });
+        v.querySelectorAll('source').forEach(function(s){ push(s.src, t); });
       });
       document.querySelectorAll('a[href]').forEach(function(a){
         var h = a.href || '';
-        if (/\\.(mp4|m3u8|mov|m4v|flv|webm|mkv)(\\?|#|$)/i.test(h)) out.push(h);
+        if (/\\.(mp4|m3u8|mov|m4v|flv|webm|mkv)(\\?|#|$)/i.test(h)) push(h, textOf(a));
       });
       return JSON.stringify(out);
     })()

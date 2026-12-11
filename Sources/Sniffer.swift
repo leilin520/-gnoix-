@@ -54,6 +54,8 @@ struct SniffedVideo: Identifiable, Equatable {
     let sizeHint: Int64?
     /// 发现时页面标题（下载命名时参考）
     let pageTitle: String?
+    /// 视频本身的标题（<video> 的 title/aria-label 或就近标题文字；下载命名第一优先）
+    let displayTitle: String?
 
     static func == (lhs: SniffedVideo, rhs: SniffedVideo) -> Bool {
         lhs.url.absoluteString == rhs.url.absoluteString
@@ -71,7 +73,7 @@ final class SnifferStore: ObservableObject {
         videos.insert(video, at: 0)
     }
 
-    func add(url: URL, kind: VideoKind, mimeType: String?, sourcePage: URL?, sizeHint: Int64?, pageTitle: String?) {
+    func add(url: URL, kind: VideoKind, mimeType: String?, sourcePage: URL?, sizeHint: Int64?, pageTitle: String?, displayTitle: String? = nil) {
         add(SniffedVideo(
             url: url,
             kind: kind,
@@ -79,7 +81,8 @@ final class SnifferStore: ObservableObject {
             sourcePage: sourcePage,
             foundAt: Date(),
             sizeHint: sizeHint,
-            pageTitle: pageTitle
+            pageTitle: pageTitle,
+            displayTitle: displayTitle
         ))
     }
 
@@ -111,6 +114,11 @@ enum Sniffer {
         "mp4", "m3u8", "mov", "m4v", "flv", "ts", "webm", "mkv",
     ]
 
+    /// 分片类后缀/MIME：绝不作为单独视频列出（它们是某个 m3u8 的片段，
+    /// 下载时由 HLS 手动下载合并进一个视频；单独列出来既没法播也没法下）。
+    private static let segmentExtensions: Set<String> = ["ts", "m4s", "aac"]
+    private static let segmentMIMEs: Set<String> = ["video/mp2t", "audio/aac"]
+
     /// 判断一个响应是不是视频资源。MIME 与扩展名任一命中即算。
     /// - Parameters:
     ///   - url: 资源地址
@@ -118,18 +126,25 @@ enum Sniffer {
     ///   - contentLength: 响应 Content-Length（可空）
     ///   - page: 发现页面
     ///   - pageTitle: 发现时页面标题
+    ///   - videoTitle: 视频本身的标题（<video> title / 就近标题文字，可空）
     static func detect(
         url: URL,
         mimeType: String?,
         contentLength: Int64?,
         page: URL?,
-        pageTitle: String?
+        pageTitle: String?,
+        videoTitle: String? = nil
     ) -> SniffedVideo? {
         let cleanMIME = mimeType?
             .split(separator: ";").first
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
         let ext = url.pathExtension.lowercased()
+
+        // 分片直接过滤：.ts/.m4s/.aac 永远不单独列出（归属的 m3u8 会单独列一条）。
+        if segmentExtensions.contains(ext) { return nil }
+        if let mime = cleanMIME, segmentMIMEs.contains(mime) { return nil }
+
         let mimeHit = cleanMIME.map { videoMIMEs.contains($0) } ?? false
         let extHit = videoExtensions.contains(ext)
 
@@ -157,12 +172,13 @@ enum Sniffer {
             sourcePage: page,
             foundAt: Date(),
             sizeHint: contentLength,
-            pageTitle: pageTitle
+            pageTitle: pageTitle,
+            displayTitle: videoTitle
         )
     }
 
     /// 仅按地址判断（JS 扫描 / XHR 钩子回传的地址没有 MIME，用扩展名判断）。
-    static func detectByURL(_ url: URL, page: URL?, pageTitle: String?) -> SniffedVideo? {
-        detect(url: url, mimeType: nil, contentLength: nil, page: page, pageTitle: pageTitle)
+    static func detectByURL(_ url: URL, page: URL?, pageTitle: String?, videoTitle: String? = nil) -> SniffedVideo? {
+        detect(url: url, mimeType: nil, contentLength: nil, page: page, pageTitle: pageTitle, videoTitle: videoTitle)
     }
 }

@@ -2,13 +2,14 @@
 //  BrowserView.swift
 //  VideoSnifferBrowser
 //
-//  模块根视图（v1.1.0）：
+//  模块根视图（v1.2.0）：
 //    - 首页：大搜索栏（搜索引擎徽标 + 粘贴前往）+ 自定义常用网址 + 书签/历史/文件快捷入口，
 //      支持自定义背景图（全屏 + 遮罩）。
-//    - 浏览页：顶部导航条（返回 / 标签切换 / 标题胶囊 / 首页 / 标签数）+ WKWebView，
-//      嗅到视频时出现“发现 N 个视频”入口。
+//    - 浏览页：顶部导航条（返回 / 标签切换 / 标题胶囊 / 首页 / 标签数）+ WKWebView
+//      （长按视频可下载），嗅到视频时出现“发现 N 个视频”入口。
 //    - 底部工具栏（首页与浏览页共用）：标签数 / 菜单 / 刷新 / 设置。
 //    - 标签切换器、菜单、书签、历史、文件、嗅探列表、设置均以 Sheet 打开。
+//    - 文件页的下载任务失败时显示真实原因并可重试。
 //
 //  注意：
 //  - 搜索引擎徽标是文字徽章（字母/汉字 + 品牌色），不是官方 Logo 图（插件不带图片资源）。
@@ -422,7 +423,7 @@ struct BrowsingPageView: View {
                 ProgressView(value: tab.loadProgress)
                     .progressViewStyle(.linear)
             }
-            WebViewContainer(webView: tab.webView)
+            WebViewContainer(webView: tab.webView, tab: tab)
                 .id(tab.id)
             if !sniffer.videos.isEmpty {
                 snifferPill
@@ -829,9 +830,11 @@ struct FilesView: View {
                 if !downloads.tasks.isEmpty {
                     Section("下载任务") {
                         ForEach(downloads.tasks) { task in
-                            DownloadTaskRow(task: task) {
-                                downloads.cancel(taskID: task.id)
-                            }
+                            DownloadTaskRow(
+                                task: task,
+                                onCancel: { downloads.cancel(taskID: task.id) },
+                                onRetry: { downloads.retry(taskID: task.id) }
+                            )
                         }
                     }
                 }
@@ -865,6 +868,7 @@ struct FilesView: View {
 struct DownloadTaskRow: View {
     let task: DownloadTask
     let onCancel: () -> Void
+    let onRetry: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -875,7 +879,9 @@ struct DownloadTaskRow: View {
             case .downloading:
                 ProgressView(value: task.progress)
                 HStack {
-                    Text("下载中 \(Int(task.progress * 100))%")
+                    Text(task.video.kind.isHLS
+                         ? "下载分片中 \(Int(task.progress / 0.9 * 100))%"
+                         : "下载中 \(Int(task.progress * 100))%")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Spacer()
@@ -896,10 +902,19 @@ struct DownloadTaskRow: View {
                 Text("已完成")
                     .font(.caption)
                     .foregroundColor(.green)
+                if let note = task.resultNote {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             case .failed:
                 Text(task.errorMessage ?? "下载失败")
                     .font(.caption)
                     .foregroundColor(.red)
+                Button("重试", action: onRetry)
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
         }
         .padding(.vertical, 4)
