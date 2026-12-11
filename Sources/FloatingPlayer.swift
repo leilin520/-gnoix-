@@ -5,9 +5,11 @@
 //  悬浮窗自定义播放器（v1.5.0）：自定义播放器打开时，地址栏胶囊右侧出现
 //  播放按钮，点一下（或直接点网页视频）视频以悬浮窗形式弹出播放；
 //  播放器挂在 BrowserViewModel 上、不绑标签，切换页面/标签都继续播，
-//  点左上角 × 关闭。悬浮窗可拖动，控件：上方 下载/画中画/投屏/播放速度，
-//  下方左 暂停/播放、中间进度条、右 全屏；点视频中间显示/隐藏控件，
-//  3 秒不操作自动隐藏。
+//  点左上角 × 关闭。悬浮窗左右靠拢屏幕边缘、上下可拖动（v1.5.1），
+//  控件：上方 下载/画中画/投屏/播放速度，下方左 暂停/播放、
+//  中间进度条、右 全屏；点视频中间显示/隐藏控件，3 秒不操作自动隐藏。
+//  全屏自适应横竖（v1.5.1）：横屏视频在竖屏下旋转 90° 铺满，
+//  控件与悬浮窗同一套（含左上角 ×），同样 3 秒自动隐藏。
 //
 //  限制（如实说明）：DRM/加密流播不了；投屏（AirPlay）取决于同一网络下
 //  有没有可用设备；画中画小窗能否切后台持续出声取决于宿主授予的
@@ -35,7 +37,12 @@ final class FloatingPlayerController: NSObject, ObservableObject {
     /// 窗内短提示（如“已加入下载”），几秒后自动消失。
     @Published var toastMessage: String?
     /// 拖动位置（相对默认锚点的偏移；切标签不重置，窗还在原地）。
+    /// v1.5.1 窗体左右靠拢屏幕边缘，只用 height（上下拖动），
+    /// width 恒为 0。
     @Published var offset: CGSize = .zero
+    /// 当前视频宽高比（宽/高，缺省 16:9）：悬浮窗高度与全屏
+    /// 横竖适配都按它算，播放中从 presentationSize 更新。
+    @Published private(set) var videoAspect: CGFloat = 16.0 / 9.0
 
     /// 播放器本体（复用同一个实例换 item，图层/画中画控制器不失效）。
     private(set) var player: AVPlayer?
@@ -76,6 +83,7 @@ final class FloatingPlayerController: NSObject, ObservableObject {
         player.defaultRate = rate
         currentTime = 0
         duration = 0
+        videoAspect = 16.0 / 9.0 // 新视频先按 16:9，拿到真实尺寸再更新
         isActive = true
         player.play()
         isPlaying = true
@@ -206,6 +214,14 @@ final class FloatingPlayerController: NSObject, ObservableObject {
                    itemDuration.isFinite, itemDuration > 0 {
                     self.duration = itemDuration
                 }
+                // 视频真实宽高比（悬浮窗高度/全屏横竖适配用）。
+                if let size = self.player?.currentItem?.presentationSize,
+                   size.width > 0, size.height > 0 {
+                    let aspect = size.width / size.height
+                    if abs(aspect - self.videoAspect) > 0.01 {
+                        self.videoAspect = aspect
+                    }
+                }
             }
         }
         // 播放状态同步（全屏/画中画里暂停了，窗内按钮图标也要跟上）。
@@ -251,37 +267,26 @@ struct FloatingPlayerView: View {
     var body: some View {
         GeometryReader { geo in
             if controller.isActive {
-                let width = min(geo.size.width * 0.72, 520)
-                let height = width * 9 / 16
+                // v1.5.1：窗体左右靠拢屏幕边缘（两侧各留 8pt），
+                // 高度按视频宽高比算（竖屏视频封顶 62% 屏高，
+                // 超出部分视频在窗内留黑边）；拖动只上下移动。
+                let width = max(geo.size.width - 16, 120)
+                let height = min(width / controller.videoAspect, geo.size.height * 0.62)
+                let centerY = min(
+                    max(geo.size.height * 0.32 + controller.offset.height, height / 2 + 8),
+                    geo.size.height - height / 2 - 8
+                )
                 playerWindow
                     .frame(width: width, height: height)
-                    .position(
-                        x: geo.size.width / 2 + controller.offset.width,
-                        y: geo.size.height * 0.32 + controller.offset.height
-                    )
-                    .gesture(dragGesture(in: geo.size))
+                    .position(x: geo.size.width / 2, y: centerY)
+                    .gesture(dragGesture(in: geo.size, windowHeight: height))
             }
         }
         .fullScreenCover(isPresented: $showFullscreen, onDismiss: {
             // 全屏回来控件先显示，3 秒后照常自动隐藏。
             showControlsAndScheduleHide()
         }) {
-            ZStack(alignment: .topLeading) {
-                FullscreenPlayerView(player: controller.player)
-                    .ignoresSafeArea()
-                Button(action: { showFullscreen = false }) {
-                    Image(systemName: "xmark")
-                        .font(.headline.bold())
-                        .foregroundColor(.white)
-                        .padding(10)
-                        .background(Color.black.opacity(0.45))
-                        .clipShape(Circle())
-                }
-                .padding(.leading, 16)
-                .padding(.top, 8)
-                .accessibilityLabel("退出全屏")
-            }
-            .background(Color.black.ignoresSafeArea())
+            fullscreenView
         }
         .onChange(of: controller.isActive) { active in
             if active {
@@ -290,6 +295,48 @@ struct FloatingPlayerView: View {
                 hideTask?.cancel()
             }
         }
+    }
+
+    // MARK: 全屏（自适应横竖；控件含左上角 ×，3 秒不操作自动隐藏）
+
+    /// 全屏自适应横竖（v1.5.1）：横屏视频在竖屏下把画面旋转 90°
+    /// 铺满（宿主可能锁竖屏，不能只靠设备旋转；宿主允许旋转时
+    /// GeometryReader 尺寸随之变化，旋转自动取消）；竖屏视频在
+    /// 横屏下同理。控件与悬浮窗同一套，点中间显示、3 秒隐藏。
+    private var fullscreenView: some View {
+        GeometryReader { geo in
+            let screenLandscape = geo.size.width > geo.size.height
+            let videoLandscape = controller.videoAspect > 1.05
+            let videoPortrait = controller.videoAspect < 0.95
+            let rotated = (videoLandscape && !screenLandscape)
+                || (videoPortrait && screenLandscape)
+            let contentWidth = rotated ? geo.size.height : geo.size.width
+            let contentHeight = rotated ? geo.size.width : geo.size.height
+            ZStack {
+                PlayerLayerView(player: controller.player) { layer in
+                    controller.playerLayer = layer
+                }
+                // 点视频中间显示/隐藏控件（与悬浮窗一致）。
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleControls() }
+
+                if controlsVisible {
+                    controlsOverlay(isFullscreen: true)
+                        .transition(.opacity)
+                }
+
+                toastOverlay
+            }
+            .frame(width: contentWidth, height: contentHeight)
+            .background(Color.black)
+            .rotationEffect(.degrees(rotated ? 90 : 0))
+            .position(x: geo.size.width / 2, y: geo.size.height / 2)
+            .animation(.easeInOut(duration: 0.2), value: controlsVisible)
+        }
+        .background(Color.black.ignoresSafeArea())
+        .ignoresSafeArea()
+        .onAppear { showControlsAndScheduleHide() }
     }
 
     // MARK: 窗体
@@ -305,24 +352,11 @@ struct FloatingPlayerView: View {
                 .onTapGesture { toggleControls() }
 
             if controlsVisible {
-                controlsOverlay
+                controlsOverlay(isFullscreen: false)
                     .transition(.opacity)
             }
 
-            if let toast = controller.toastMessage {
-                VStack {
-                    Spacer()
-                    Text(toast)
-                        .font(.caption.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.65))
-                        .clipShape(Capsule())
-                        .padding(.bottom, 44)
-                }
-                .allowsHitTesting(false)
-            }
+            toastOverlay
         }
         .background(Color.black)
         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -334,12 +368,38 @@ struct FloatingPlayerView: View {
         .animation(.easeInOut(duration: 0.2), value: controlsVisible)
     }
 
-    private var controlsOverlay: some View {
+    /// 窗内短提示（悬浮窗与全屏共用）。
+    @ViewBuilder
+    private var toastOverlay: some View {
+        if let toast = controller.toastMessage {
+            VStack {
+                Spacer()
+                Text(toast)
+                    .font(.caption.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.65))
+                    .clipShape(Capsule())
+                    .padding(.bottom, 44)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// 控件层（悬浮窗与全屏共用）：上方左 ×（悬浮窗=关闭，
+    /// 全屏=退出全屏），右 下载/画中画/投屏/播放速度；
+    /// 下方左暂停/播放、中间进度条+时间、右全屏/退出全屏。
+    private func controlsOverlay(isFullscreen: Bool) -> some View {
         VStack(spacing: 0) {
-            // 上方：左关闭；右 下载 / 画中画 / 投屏 / 播放速度
+            // 上方：左关闭/退出全屏；右 下载 / 画中画 / 投屏 / 播放速度
             HStack(spacing: 18) {
-                controlButton("xmark", label: "关闭悬浮窗") {
-                    controller.close()
+                controlButton("xmark", label: isFullscreen ? "退出全屏" : "关闭悬浮窗") {
+                    if isFullscreen {
+                        showFullscreen = false
+                    } else {
+                        controller.close()
+                    }
                 }
                 Spacer()
                 controlButton("arrow.down.to.line", label: "下载视频") {
@@ -394,8 +454,13 @@ struct FloatingPlayerView: View {
                 Text(controller.duration > 0 ? timeText(controller.duration) : "--:--")
                     .font(.caption2.monospacedDigit())
                     .foregroundColor(.white)
-                controlButton("arrow.up.left.and.arrow.down.right", label: "全屏") {
-                    showFullscreen = true
+                controlButton(
+                    isFullscreen
+                        ? "arrow.down.right.and.arrow.up.left"
+                        : "arrow.up.left.and.arrow.down.right",
+                    label: isFullscreen ? "退出全屏" : "全屏"
+                ) {
+                    showFullscreen = !isFullscreen
                 }
             }
             .padding(.horizontal, 12)
@@ -476,24 +541,22 @@ struct FloatingPlayerView: View {
         }
     }
 
-    // MARK: 拖动移位（钳在屏幕内大半个窗可见）
+    // MARK: 拖动移位（v1.5.1 窗体左右靠边，只上下拖；钳在屏幕内）
 
-    private func dragGesture(in containerSize: CGSize) -> some Gesture {
+    private func dragGesture(in containerSize: CGSize, windowHeight: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 8)
             .onChanged { value in
                 if dragStartOffset == nil {
                     dragStartOffset = controller.offset
                 }
                 guard let start = dragStartOffset else { return }
-                let rawX = start.width + value.translation.width
+                // 窗中心默认在高*0.32；偏移钳制保证窗不被拖出屏幕找不回。
                 let rawY = start.height + value.translation.height
-                // 窗中心默认在 (宽/2, 高*0.32)；偏移钳制保证窗不被拖出屏幕找不回。
-                let minX = -containerSize.width / 2 + 70
-                let maxX = containerSize.width / 2 - 70
-                let minY = -containerSize.height * 0.32 + 70
-                let maxY = containerSize.height * 0.68 - 70
+                let minY = windowHeight / 2 + 8 - containerSize.height * 0.32
+                let maxY = containerSize.height - windowHeight / 2 - 8
+                    - containerSize.height * 0.32
                 controller.offset = CGSize(
-                    width: min(max(rawX, minX), maxX),
+                    width: 0,
                     height: min(max(rawY, minY), maxY)
                 )
             }
@@ -521,7 +584,7 @@ struct FloatingPlayerView: View {
     }
 }
 
-// MARK: - UIKit 桥接（播放图层 / 投屏按钮 / 全屏播放器）
+// MARK: - UIKit 桥接（播放图层 / 投屏按钮）
 
 /// AVPlayerLayer 宿主视图。
 private final class PlayerLayerHostView: UIView {
@@ -569,22 +632,4 @@ private struct RoutePickerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
-}
-
-/// 全屏：系统播放器接管同一个 AVPlayer，退出后回到悬浮窗继续播。
-private struct FullscreenPlayerView: UIViewControllerRepresentable {
-    let player: AVPlayer?
-
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let viewController = AVPlayerViewController()
-        viewController.player = player
-        viewController.showsPlaybackControls = true
-        return viewController
-    }
-
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        if uiViewController.player !== player {
-            uiViewController.player = player
-        }
-    }
 }

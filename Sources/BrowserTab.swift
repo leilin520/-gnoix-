@@ -73,10 +73,15 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         return "起始页"
     }
 
-    /// 一次被自动跳转拦截拦下的导航，等用户在底部横幅确认是否前往。
+    /// 一次被自动跳转拦截拦下的导航，等用户在底部横幅确认。
+    /// 两种：跳出 App 的自定义协议（appName 为 nil，横幅问“是否前往”）；
+    /// 通用链接（appName 非 nil，如点哔哩哔哩的 https 链接会直接打开
+    /// 哔哩哔哩 App，v1.5.1 起拦下问“在浏览器打开 / 打开App / 取消”）。
     struct PendingRedirect: Identifiable {
         let id = UUID()
         let url: URL
+        /// 通用链接对应的 App 名（如“哔哩哔哩”）；自定义协议跳 App 时为 nil。
+        var appName: String? = nil
         /// 横幅显示用：跳 App 显示完整 scheme 地址（如 bilibili://…），
         /// http(s) 显示 host + 路径（太长截断）。
         var displayText: String {
@@ -359,15 +364,23 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         pendingRedirect = nil
     }
 
-    /// 底部横幅点“前往”：跳出 App 的地址交给系统打开（哔哩哔哩/美团等）；
-    /// 手机上没装对应 App（canOpenURL 为 false）时弹提示，不静默失败。
-    /// http(s) 地址不会走到这里（浏览器内跳转不弹横幅），留作兜底按
-    /// 应用发起的加载打开（load() 打标记，不会被拦截再次拦下）。
+    /// 底部横幅点“前往/打开App”：把地址交给系统打开。
+    /// 自定义协议（bilibili:// 等）：没装对应 App（canOpenURL 为 false）
+    /// 时弹提示，不静默失败。通用链接（https + appName）：交给系统后
+    /// iOS 会打开对应 App（没装则去 Safari，用户明确点了“打开App”）。
     func confirmPendingRedirect() {
         guard let pending = pendingRedirect else { return }
         pendingRedirect = nil
         let url = pending.url
+        if pending.appName != nil {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            logger.log("用户确认打开 App（通用链接）：\(url.absoluteString)",
+                       level: .info, tag: "VideoSnifferBrowser")
+            return
+        }
         if url.scheme == "http" || url.scheme == "https" {
+            // 兜底：非通用链接的 http(s) 不该走到这里，按应用发起的加载
+            // 打开（load() 打标记，不会被拦截再次拦下）。
             load(url)
             return
         }
@@ -380,6 +393,15 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
             logger.log("跳出 App 失败（canOpenURL 为 false）：\(url.absoluteString)",
                        level: .warn, tag: "VideoSnifferBrowser")
         }
+    }
+
+    /// 通用链接横幅点“在浏览器打开”：程序化 load() 不会触发通用链接
+    /// 跳 App（只有用户点按才跳），且 load() 打了应用发起标记，
+    /// 不会被拦截再次拦下，页面直接在本浏览器打开。
+    func openPendingInBrowser() {
+        guard let pending = pendingRedirect else { return }
+        pendingRedirect = nil
+        load(pending.url)
     }
 
     /// 底部横幅点“取消”：留在当前页。
@@ -486,6 +508,12 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     /// 打开对应 App。现在 scheme 检查提到函数最前面、任意框架
     /// （主框架/子框架/window.open 的 nil targetFrame）都拦；
     /// 子框架的 http/https 导航仍不拦（iframe 合法跨站加载）。
+    ///
+    /// v1.5.1 再修一类：通用链接。点哔哩哔哩/美团等 App 的 https 链接
+    /// （如 Bing 搜索结果）iOS 直接打开 App，不走自定义协议。
+    /// 开关开着时用户点按已知 App 域名先拦下底部询问
+    /// （在浏览器打开/打开App/取消）；页面自己发起的跳转、地址栏直达、
+    /// 已在该网站内浏览时的站内点按都不问。见 universalLinkApps。
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -507,6 +535,26 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
             return
         }
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        // 通用链接跳 App（v1.5.1）：哔哩哔哩/美团等 App 把自己的 https
+        // 域名注册成通用链接，用户点按这类链接时 iOS 直接打开 App，
+        // 根本不走自定义协议，scheme 检查拦不到（用户实测：Bing 搜
+        // 哔哩哔哩点第一、二个结果直接跳 App）。开关开着时，用户点按
+        // 主框架打开已知 App 域名就拦下，底部横幅问“在浏览器打开 /
+        // 打开App / 取消”。只拦点按：页面自己发起的 https 跳转照常在
+        // 浏览器内加载；地址栏/书签等应用发起的加载不是 linkActivated，
+        // 不拦（输 bilibili.com 直达网页版）。已经在该 App 的网站里
+        // 浏览时站内点链接不问（否则每点一下都弹横幅）。
+        if blockRedirectsEnabled, isMainFrame,
+           navigationAction.navigationType == .linkActivated,
+           let target = navigationAction.request.url,
+           let scheme = target.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           let appName = Self.universalLinkAppName(forHost: target.host),
+           Self.universalLinkAppName(forHost: committedHost) != appName {
+            promptUniversalLink(to: target, appName: appName)
+            decisionHandler(.cancel)
+            return
+        }
         // 子框架的 http/https 导航不拦，也不消耗任何放行额度。
         guard isMainFrame else {
             decisionHandler(.allow)
@@ -638,13 +686,65 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         pendingRedirect = PendingRedirect(url: target)
     }
 
+    /// 拦下一次通用链接点按：计数 + 日志 + 底部横幅询问
+    /// “在浏览器打开 / 打开App / 取消”。横幅已在时替换成最新目的地。
+    private func promptUniversalLink(to target: URL, appName: String) {
+        blockedRedirectCount += 1
+        logger.log("已拦截通用链接并询问：\(target.absoluteString)（\(appName) App，累计 \(blockedRedirectCount) 次）",
+                   level: .warn, tag: "VideoSnifferBrowser")
+        pendingRedirect = PendingRedirect(url: target, appName: appName)
+    }
+
+    /// 已知会把 https 链接变成跳 App（通用链接）的域名 → App 名。
+    /// host 等于域名或以“.域名”结尾即命中。
+    /// 取舍：qq.com 太宽（新闻/邮箱等大量普通链接），只收 v.qq.com
+    /// （腾讯视频）、y.qq.com（QQ音乐）；baidu.com 不收——搜索引擎
+    /// 本身和大量结果链接都在这个域名下，拦了会频繁打断正常搜索，
+    /// 百度 App 的通用链接也只覆盖部分路径。
+    private static let universalLinkApps: [(domain: String, appName: String)] = [
+        ("bilibili.com", "哔哩哔哩"),
+        ("b23.tv", "哔哩哔哩"),
+        ("meituan.com", "美团"),
+        ("dianping.com", "大众点评"),
+        ("taobao.com", "淘宝"),
+        ("tmall.com", "天猫"),
+        ("jd.com", "京东"),
+        ("weibo.com", "微博"),
+        ("zhihu.com", "知乎"),
+        ("xiaohongshu.com", "小红书"),
+        ("xhslink.com", "小红书"),
+        ("douyin.com", "抖音"),
+        ("kuaishou.com", "快手"),
+        ("pinduoduo.com", "拼多多"),
+        ("yangkeduo.com", "拼多多"),
+        ("alipay.com", "支付宝"),
+        ("1688.com", "1688"),
+        ("music.163.com", "网易云音乐"),
+        ("v.qq.com", "腾讯视频"),
+        ("y.qq.com", "QQ音乐"),
+    ]
+
+    /// host 是否属于已知 App 通用链接域名，是则返回 App 名。
+    private static func universalLinkAppName(forHost host: String?) -> String? {
+        guard let host = host?.lowercased(), !host.isEmpty else { return nil }
+        for entry in universalLinkApps
+        where host == entry.domain || host.hasSuffix("." + entry.domain) {
+            return entry.appName
+        }
+        return nil
+    }
+
     // MARK: - WKUIDelegate（新窗口请求）
 
     /// window.open / target="_blank"（v1.5.0 新增；此前没设 uiDelegate，
     /// 这类导航被 WebKit 丢弃，点了没反应）。
     /// - 跳 App 协议：开关开着时底部询问（正常流程 decidePolicyFor 已先
     ///   拦下，这里是第二道防线）；关着时与旧版一致，不打开。
-    /// - http/https：在当前标签打开（不新开标签，避免标签爆炸；
+    /// - 用户点按的通用链接（v1.5.1）：开关开着时同样底部询问，
+    ///   不直接 load（点按通用链接会跳 App；程序化 load 不会，
+    ///   “在浏览器打开”走的就是 load）。JS window.open 不是点按，
+    ///   照常在当前标签打开，不询问。
+    /// - 其他 http/https：在当前标签打开（不新开标签，避免标签爆炸；
     ///   按应用发起的加载标记，自动跳转拦截不误拦）。
     func webView(
         _ webView: WKWebView,
@@ -657,7 +757,14 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
             return nil
         }
         if scheme == "http" || scheme == "https" {
-            load(target)
+            if blockRedirectsEnabled,
+               navigationAction.navigationType == .linkActivated,
+               let appName = Self.universalLinkAppName(forHost: target.host),
+               Self.universalLinkAppName(forHost: committedHost) != appName {
+                promptUniversalLink(to: target, appName: appName)
+            } else {
+                load(target)
+            }
         } else if blockRedirectsEnabled,
                   !["about", "data", "blob", "javascript"].contains(scheme) {
             promptAppJump(to: target)
@@ -833,9 +940,12 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         }
     }
 
-    /// 地址栏胶囊里的播放按钮（v1.5.0，自定义播放器开且嗅到视频时显示）：
+    /// 地址栏胶囊里的播放按钮（v1.5.0；v1.5.1 起自定义播放器开着就
+    /// 显示，不再要求嗅探列表非空——MSE/blob 播放器清单地址不带
+    /// .m3u8 后缀或在 worker 里拉取时嗅探列表是空的，按钮却该在）：
     /// 探针脚本找页面正在播的视频并暂停页面全部视频防双声，
-    /// 地址解析与点按播放同一套（直链优先、嗅探兜底）。
+    /// 地址解析与点按播放同一套（直链优先、嗅探兜底）；
+    /// 页面上根本没有视频、嗅探也没有时提示“未检测到视频”。
     func openFloatingPlayer() {
         webView.evaluateJavaScript(PageScripts.floatingPlayerProbe) { [weak self] result, _ in
             guard let self else { return }
@@ -846,6 +956,12 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
                let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 rawURL = dict["url"] as? String ?? ""
                 title = dict["title"] as? String ?? ""
+            }
+            if rawURL.isEmpty && self.sniffer.videos.isEmpty {
+                // 探针顺手暂停了页面视频（防双声），没找到可播的就恢复。
+                self.webView.evaluateJavaScript(PageScripts.resumePageVideo, completionHandler: nil)
+                self.noticeMessage = "未检测到视频：当前页面没有可播放的视频。视频还没加载出来时，等它开始播放后再点。"
+                return
             }
             self.handleCustomPlayerTap(rawURL: rawURL, title: title)
         }

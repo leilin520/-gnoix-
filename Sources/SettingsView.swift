@@ -150,14 +150,14 @@ struct SettingsView: View {
                     .onChange(of: blockRedirects) { newValue in
                         applyBlockRedirects(newValue)
                     }
-                Text("打开后，网页自己发起的自动跳转会被拦下并提示，点链接、表单提交和站内跳转不受影响；网页试图跳到哔哩哔哩、美团等其他 App 时，会在页面底部询问是否前往。个别登录流程可能受影响，遇到时关掉即可。")
+                Text("打开后，网页自己发起的自动跳转会被拦下并提示，表单提交和站内跳转不受影响；网页试图跳到哔哩哔哩、美团等其他 App 时，会在页面底部询问是否前往；点哔哩哔哩、美团等 App 的网页链接时，也会先询问在浏览器打开还是打开 App。个别登录流程可能受影响，遇到时关掉即可。")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Toggle("自定义播放器", isOn: $customPlayer)
                     .onChange(of: customPlayer) { newValue in
                         applyCustomPlayer(newValue)
                     }
-                Text("打开后，嗅到视频的页面地址栏右侧会出现播放按钮，点一下（或直接点网页视频）视频以悬浮窗播放，切页面也继续播；没有直链的分片拼流解析不了时会恢复页面播放并提示。")
+                Text("打开后，浏览页面时地址栏右侧会出现播放按钮，点一下（或直接点网页视频）视频以悬浮窗播放，切页面也继续播；没有直链的分片拼流解析不了时会恢复页面播放并提示。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

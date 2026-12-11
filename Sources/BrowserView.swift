@@ -560,14 +560,32 @@ struct BrowsingPageView: View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.uturn.forward")
                 .foregroundColor(.orange)
-            Text("网页试图打开其他 App（\(pending.displayText)），是否前往？")
-                .font(.subheadline)
-                .lineLimit(2)
-            Spacer()
-            Button("取消") { tab.cancelPendingRedirect() }
-                .font(.subheadline)
-            Button("前往") { tab.confirmPendingRedirect() }
-                .font(.subheadline.bold())
+            if let appName = pending.appName {
+                // 通用链接（v1.5.1）：点 https 链接会直接打开 App，
+                // 给三个选择：在浏览器打开 / 打开App / 取消。
+                Text("网页试图打开\(appName) App")
+                    .font(.subheadline)
+                    .lineLimit(2)
+                Spacer()
+                Button("取消") { tab.cancelPendingRedirect() }
+                    .font(.subheadline)
+                    .fixedSize()
+                Button("在浏览器打开") { tab.openPendingInBrowser() }
+                    .font(.subheadline)
+                    .fixedSize()
+                Button("打开App") { tab.confirmPendingRedirect() }
+                    .font(.subheadline.bold())
+                    .fixedSize()
+            } else {
+                Text("网页试图打开其他 App（\(pending.displayText)），是否前往？")
+                    .font(.subheadline)
+                    .lineLimit(2)
+                Spacer()
+                Button("取消") { tab.cancelPendingRedirect() }
+                    .font(.subheadline)
+                Button("前往") { tab.confirmPendingRedirect() }
+                    .font(.subheadline.bold())
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -609,8 +627,12 @@ struct BrowsingPageView: View {
                         .foregroundColor(.purple)
                         .clipShape(Capsule())
                 }
-                // 网址胶囊：点标题编辑地址；自定义播放器开且本页嗅到视频时，
-                // 胶囊右侧出现播放按钮（v1.5.0），点一下视频以悬浮窗弹出。
+                // 网址胶囊：点标题编辑地址；自定义播放器开着时胶囊右侧
+                // 出现播放按钮（v1.5.0），点一下视频以悬浮窗弹出。
+                // v1.5.1：不再要求嗅探列表非空——MSE/blob 播放器清单
+                // 地址不带 .m3u8 后缀时嗅探列表是空的，按钮却该在
+                // （用户实测悬浮窗播着、胶囊里没按钮）；没视频时点按钮
+                // 提示“未检测到视频”。标题截断、按钮不被挤压。
                 HStack(spacing: 6) {
                     Button(action: startAddressEdit) {
                         Text(tab.pageTitle.isEmpty ? (tab.currentURL?.absoluteString ?? "新标签页") : tab.pageTitle)
@@ -619,12 +641,14 @@ struct BrowsingPageView: View {
                             .truncationMode(.tail)
                             .frame(maxWidth: .infinity)
                     }
-                    if viewModel.customPlayerEnabled && !sniffer.videos.isEmpty {
+                    if viewModel.customPlayerEnabled {
                         Button(action: { tab.openFloatingPlayer() }) {
                             Image(systemName: "play.rectangle.fill")
                                 .font(.title3)
                                 .foregroundColor(.accentColor)
                         }
+                        .fixedSize()
+                        .layoutPriority(1)
                         .accessibilityLabel("悬浮窗播放视频")
                     }
                 }
