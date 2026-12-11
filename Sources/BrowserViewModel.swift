@@ -31,6 +31,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
     static let prefAdBlock = "video-sniffer-browser.adBlock" // 缺省 on（规则保守）
     static let prefBlockRedirects = "video-sniffer-browser.blockRedirects" // 缺省 off
     static let prefCustomPlayer = "video-sniffer-browser.customPlayer" // 缺省 off
+    static let prefHomeTitle = "video-sniffer-browser.homeTitle" // 首页字标，缺省“嗅探浏览器”
 
     // MARK: - 对外状态
 
@@ -49,6 +50,8 @@ final class BrowserViewModel: NSObject, ObservableObject {
     @Published var blockRedirects: Bool = false
     /// 自定义播放器（默认关）。
     @Published var customPlayerEnabled: Bool = false
+    /// 首页上方字标（v1.4.2 设置里可改；空值回退默认，永不为空串）。
+    @Published var homeTitle: String = "嗅探浏览器"
     /// 首页自定义背景图（nil = 默认背景）。
     @Published var backgroundImage: UIImage?
 
@@ -108,6 +111,10 @@ final class BrowserViewModel: NSObject, ObservableObject {
         if let customPlayer = context.preferences.string(forKey: Self.prefCustomPlayer) {
             customPlayerEnabled = customPlayer == "on"
         }
+        if let title = context.preferences.string(forKey: Self.prefHomeTitle) {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { homeTitle = trimmed }
+        }
         downloads.downloadQualityHigh = downloadQualityHigh
         downloads.exportPresetName = downloadQualityHigh
             ? AVAssetExportPresetHighestQuality
@@ -128,6 +135,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
     /// 新建一个首页标签并切过去。
     @discardableResult
     func newTab() -> BrowserTab {
+        selectedTab?.clearRedirectPrompt()
         let tab = BrowserTab(owner: self, logger: context.logger)
         configureTab(tab)
         tabs.append(tab)
@@ -138,6 +146,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
     /// 新建一个无痕标签并切过去（非持久化存储、不记历史，关掉即丢弃数据）。
     @discardableResult
     func newIncognitoTab() -> BrowserTab {
+        selectedTab?.clearRedirectPrompt()
         let tab = BrowserTab(owner: self, logger: context.logger, isIncognito: true)
         configureTab(tab)
         tabs.append(tab)
@@ -156,6 +165,8 @@ final class BrowserViewModel: NSObject, ObservableObject {
     /// 选中一个标签。
     func selectTab(_ tab: BrowserTab) {
         guard tabs.contains(where: { $0.id == tab.id }) else { return }
+        // 切走时清掉旧标签的待确认跳转横幅，回来时不该还挂着。
+        if tab.id != selectedTabID { selectedTab?.clearRedirectPrompt() }
         selectedTabID = tab.id
     }
 
@@ -233,7 +244,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
         reloadSelectedTabIfBrowsing()
     }
 
-    /// 自动跳转拦截开关（默认关；启发式判断，见 BrowserTab 导航代理）。
+    /// 自动跳转拦截开关（默认关；开启后页面发起的跳转拦下并在底部询问，见 BrowserTab 导航代理）。
     func setBlockRedirects(_ enabled: Bool) {
         guard enabled != blockRedirects else { return }
         blockRedirects = enabled
@@ -247,6 +258,18 @@ final class BrowserViewModel: NSObject, ObservableObject {
         customPlayerEnabled = enabled
         context.preferences.set(enabled ? "on" : "off", forKey: Self.prefCustomPlayer)
         tabs.forEach { $0.setCustomPlayer(enabled) }
+    }
+
+    /// 首页字标（设置里改，立即生效；清空恢复默认“嗅探浏览器”）。
+    func setHomeTitle(_ title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = trimmed.isEmpty ? "嗅探浏览器" : trimmed
+        guard effective != homeTitle else {
+            context.preferences.set(trimmed, forKey: Self.prefHomeTitle)
+            return
+        }
+        homeTitle = effective
+        context.preferences.set(trimmed, forKey: Self.prefHomeTitle)
     }
 
     private func reloadSelectedTabIfBrowsing() {
@@ -284,36 +307,6 @@ final class BrowserViewModel: NSObject, ObservableObject {
         if customLinks.contains(url: url) { return .alreadyExists }
         let title = tab.pageTitle.isEmpty ? (url.host ?? url.absoluteString) : tab.pageTitle
         return customLinks.add(name: title, url: url) ? .added : .full
-    }
-
-    /// 网页翻译：在新标签打开翻译服务处理后的当前页面（目标简体中文，
-    /// 源语言自动识别）。用百度网页翻译（国内可达；Google 翻译在国内
-    /// 一般打不开）。依赖该服务的可用性，页面打不开时新标签会直接报错。
-    /// 没有当前页面返回 false。
-    @discardableResult
-    func openTranslation() -> Bool {
-        guard let tab = selectedTab,
-              let url = tab.currentURL,
-              let scheme = url.scheme,
-              scheme == "http" || scheme == "https" else { return false }
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "fanyi.baidu.com"
-        components.path = "/transpage"
-        components.queryItems = [
-            URLQueryItem(name: "query", value: url.absoluteString),
-            URLQueryItem(name: "source", value: "url"),
-            URLQueryItem(name: "ie", value: "utf8"),
-            URLQueryItem(name: "from", value: "auto"),
-            URLQueryItem(name: "to", value: "zh"),
-            URLQueryItem(name: "render", value: "1")
-        ]
-        guard let translated = components.url else { return false }
-        let translatedTab = newTab()
-        translatedTab.load(translated)
-        context.logger.log("打开网页翻译：\(url.absoluteString)",
-                           level: .info, tag: "VideoSnifferBrowser")
-        return true
     }
 
     // MARK: - 首页背景

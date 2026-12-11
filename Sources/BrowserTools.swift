@@ -910,3 +910,287 @@ struct RemoteVideoPlayerSheet: View {
         }
     }
 }
+
+// MARK: - 网页翻译（v1.4.2，原地翻译，像 Edge）
+
+/// 原地翻译的翻译通道（目标简体中文，源语言自动识别）。主通道是火山
+/// 翻译的网页接口（translate.volcengine.com/crx/translate/v1/，免 key、
+/// 国内可达，2026-12-11 实测可用：一批文字用换行加分隔行拼成一次请求，
+/// 译文按分隔行拆回）；备用通道是 Edge 同款微软接口
+/// （edge.microsoft.com/translate/auth 取 JWT + api-edge 翻译），但该
+/// 鉴权接口 2026-12-11 实测返回 404（微软已停发免费令牌），只作火山
+/// 失败时的兜底尝试。这是用户点“网页翻译”时唯一新增的网络请求：
+/// 页面文字只在这时发给翻译接口，不点不发。全部失败时抛错，页面保持
+/// 原样，不再像 v1.4.0 那样新开标签打开百度翻译页（用户要求原地翻译）。
+actor PageTranslator {
+    static let shared = PageTranslator()
+
+    private var cachedToken: String?
+    private var tokenExpiresAt: Date = .distantPast
+
+    enum TranslateError: LocalizedError {
+        case authFailed(Int)
+        case requestFailed(Int)
+        case badResponse
+        case unavailable(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .authFailed(let code):
+                return "翻译服务鉴权失败（HTTP \(code)）"
+            case .requestFailed(let code):
+                return "翻译请求失败（HTTP \(code)）"
+            case .badResponse:
+                return "翻译服务返回了无法解析的结果"
+            case .unavailable(let detail):
+                return detail
+            }
+        }
+    }
+
+    /// 翻译一批文字（调用方负责分批：每批 ≤50 条、总字符 ≤4500）。
+    /// 返回与输入等长、顺序一致的译文数组。火山优先，失败再试微软。
+    func translateBatch(_ texts: [String]) async throws -> [String] {
+        guard !texts.isEmpty else { return [] }
+        do {
+            return try await volcTranslate(texts)
+        } catch {
+            let volcError = error
+            do {
+                return try await edgeTranslate(texts)
+            } catch {
+                throw TranslateError.unavailable(
+                    "翻译服务不可用（火山：\(volcError.localizedDescription)；微软：\(error.localizedDescription)）")
+            }
+        }
+    }
+
+    // MARK: 火山翻译（主通道）
+
+    private struct VolcResponse: Decodable {
+        let translation: String?
+    }
+
+    /// 一批文字拼成一次请求：条目之间用单独一行的 @@@ 分隔，译文按
+    /// 同样分隔拆回（实测分隔行原样保留）。拆出的段数对不上（原文里
+    /// 恰好有 @@@ 行等）就退回逐条请求，保证条数一一对应。
+    private func volcTranslate(_ texts: [String]) async throws -> [String] {
+        if texts.count == 1 {
+            return [try await volcTranslateOne(texts[0])]
+        }
+        let joined = texts.joined(separator: "\n@@@\n")
+        let translated = try await volcTranslateOne(joined)
+        let parts = translated.components(separatedBy: "\n@@@\n")
+        if parts.count == texts.count {
+            return parts
+        }
+        var results: [String] = []
+        results.reserveCapacity(texts.count)
+        for text in texts {
+            results.append(try await volcTranslateOne(text))
+        }
+        return results
+    }
+
+    private func volcTranslateOne(_ text: String) async throws -> String {
+        guard let url = URL(string: "https://translate.volcengine.com/crx/translate/v1/") else {
+            throw TranslateError.badResponse
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 30
+        // 不传 source_language：自动识别源语言（实测可用）。
+        let payload: [String: String] = ["target_language": "zh", "text": text]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw TranslateError.badResponse
+        }
+        guard http.statusCode == 200 else {
+            throw TranslateError.requestFailed(http.statusCode)
+        }
+        let decoded = try JSONDecoder().decode(VolcResponse.self, from: data)
+        guard let translation = decoded.translation else {
+            throw TranslateError.badResponse
+        }
+        return translation
+    }
+
+    // MARK: 微软 Edge 翻译（备用通道，鉴权接口实测已 404）
+
+    private struct TranslateItem: Decodable {
+        struct Translation: Decodable {
+            let text: String
+        }
+        let translations: [Translation]
+    }
+
+    private func edgeTranslate(_ texts: [String]) async throws -> [String] {
+        do {
+            return try await performEdgeTranslate(texts, token: try await validToken())
+        } catch TranslateError.requestFailed(401) {
+            // JWT 可能提前失效：清缓存、重新鉴权、只重试一次。
+            cachedToken = nil
+            tokenExpiresAt = .distantPast
+            return try await performEdgeTranslate(texts, token: try await validToken())
+        }
+    }
+
+    private func performEdgeTranslate(_ texts: [String], token: String) async throws -> [String] {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "api-edge.cognitive.microsofttranslator.com"
+        components.path = "/translate"
+        components.queryItems = [
+            URLQueryItem(name: "api-version", value: "3.0"),
+            URLQueryItem(name: "to", value: "zh-Hans")
+            // 不传 from：自动识别源语言（与 Edge 行为一致）。
+        ]
+        guard let url = components.url else { throw TranslateError.badResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 30
+        let payload = texts.map { ["Text": $0] }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw TranslateError.badResponse
+        }
+        guard http.statusCode == 200 else {
+            throw TranslateError.requestFailed(http.statusCode)
+        }
+        let items = try JSONDecoder().decode([TranslateItem].self, from: data)
+        guard items.count == texts.count else { throw TranslateError.badResponse }
+        return items.map { $0.translations.first?.text ?? "" }
+    }
+
+    /// 取有效 JWT（缓存到过期前 60 秒；解析不出过期时间就按 8 分钟缓存）。
+    private func validToken() async throws -> String {
+        if let cachedToken, Date() < tokenExpiresAt {
+            return cachedToken
+        }
+        guard let url = URL(string: "https://edge.microsoft.com/translate/auth") else {
+            throw TranslateError.badResponse
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw TranslateError.badResponse
+        }
+        guard http.statusCode == 200,
+              let token = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty
+        else {
+            throw TranslateError.authFailed(http.statusCode)
+        }
+        cachedToken = token
+        tokenExpiresAt = Self.jwtExpiry(token) ?? Date().addingTimeInterval(8 * 60)
+        return token
+    }
+
+    /// 从 JWT 的 payload 里读 exp（秒），提前 60 秒视为过期。
+    private static func jwtExpiry(_ token: String) -> Date? {
+        let parts = token.split(separator: ".")
+        guard parts.count >= 2 else { return nil }
+        var base64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while base64.count % 4 != 0 { base64 += "=" }
+        guard let data = Data(base64Encoded: base64),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let exp = (dict["exp"] as? NSNumber)?.doubleValue
+        else { return nil }
+        return Date(timeIntervalSince1970: exp - 60)
+    }
+}
+
+extension PageScripts {
+
+    // MARK: 网页翻译（原地替换文字节点，原文留在 JS 里可一键恢复）
+
+    /// 收集页面可见文字节点：跳过 script/style/code/pre/textarea/input 等
+    /// 不该翻译的区域，跳过纯空白/纯数字符号；每个节点拆出首尾空白单独存，
+    /// 翻译只送中间的正文，回填时把空白拼回去，版式不乱。
+    /// 节点与原文存在 window.__vsbTranslate，恢复原文不用再联网。
+    /// 返回 JSON 字符串 {texts: [...]}（与节点一一对应）。
+    static let translateCollect = """
+    (function(){
+      var skipTags = {SCRIPT:1, STYLE:1, CODE:1, PRE:1, TEXTAREA:1, INPUT:1,
+                      SELECT:1, OPTION:1, NOSCRIPT:1, SVG:1, CANVAS:1};
+      var nodes = [], originals = [], prefixes = [], suffixes = [], texts = [];
+      if (!document.body) return JSON.stringify({texts: []});
+      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+        acceptNode: function(node) {
+          var parent = node.parentElement;
+          if (!parent) return NodeFilter.FILTER_REJECT;
+          var el = parent;
+          while (el) {
+            if (skipTags[el.tagName]) return NodeFilter.FILTER_REJECT;
+            if (el.isContentEditable) return NodeFilter.FILTER_REJECT;
+            el = el.parentElement;
+          }
+          var raw = node.nodeValue || '';
+          var core = raw.trim();
+          if (!core) return NodeFilter.FILTER_REJECT;
+          // 没有字母的节点（纯数字/符号/中文标点）不用翻译，省请求。
+          if (!/[A-Za-z\\u00C0-\\u024F\\u0400-\\u04FF\\u3040-\\u30FF\\uAC00-\\uD7AF]/.test(core)) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      });
+      var node;
+      while ((node = walker.nextNode()) && nodes.length < 2000) {
+        var raw = node.nodeValue || '';
+        var core = raw.trim();
+        var start = raw.indexOf(core);
+        nodes.push(node);
+        originals.push(raw);
+        prefixes.push(start > 0 ? raw.slice(0, start) : '');
+        suffixes.push(start >= 0 ? raw.slice(start + core.length) : '');
+        texts.push(core);
+      }
+      window.__vsbTranslate = {
+        nodes: nodes, originals: originals,
+        prefixes: prefixes, suffixes: suffixes, translated: false
+      };
+      return JSON.stringify({texts: texts});
+    })()
+    """
+
+    /// 把译文写回收集时的文字节点（translations 经 callAsyncJavaScript
+    /// 参数传入，避免字符串转义问题）。返回实际写回的节点数。
+    static let translateApply = """
+    (function(){
+      var state = window.__vsbTranslate;
+      if (!state) return 0;
+      var count = Math.min(state.nodes.length, translations.length);
+      for (var i = 0; i < count; i++) {
+        try {
+          state.nodes[i].nodeValue =
+            state.prefixes[i] + translations[i] + state.suffixes[i];
+        } catch (e) {}
+      }
+      state.translated = true;
+      return count;
+    })()
+    """
+
+    /// 恢复原文（JS 里存着，不用联网）。返回恢复的节点数。
+    static let translateRestore = """
+    (function(){
+      var state = window.__vsbTranslate;
+      if (!state) return 0;
+      for (var i = 0; i < state.nodes.length; i++) {
+        try { state.nodes[i].nodeValue = state.originals[i]; } catch (e) {}
+      }
+      state.translated = false;
+      return state.nodes.length;
+    })()
+    """
+}

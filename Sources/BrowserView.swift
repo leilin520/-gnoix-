@@ -195,10 +195,14 @@ struct HomePageView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                // Via 风格字标：居中、轻字重、上方留白大；用自己的名字，不抄 Via 的 Logo。
-                Text("嗅探浏览器")
+                // Via 风格字标：居中、轻字重、上方留白大；文字可在设置里改
+                // （v1.4.2，默认“嗅探浏览器”），太长自动缩小字号不换行。
+                Text(viewModel.homeTitle)
                     .font(.system(size: 28, weight: .light))
                     .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .padding(.horizontal, 24)
                     .padding(.top, 56)
 
                 if tab.isIncognito {
@@ -492,18 +496,26 @@ struct BrowsingPageView: View {
             }
             WebViewContainer(webView: tab.webView, tab: tab)
                 .id(tab.id)
+            if let banner = tab.translationBanner {
+                translationBannerView(banner)
+            }
             if tab.isFindBarVisible {
                 FindInPageBar(tab: tab)
             }
             if !sniffer.videos.isEmpty {
                 snifferPill
             }
+            // 自动跳转拦截横幅（v1.4.2）：贴在页面底部、底部工具栏上方，
+            // 非模态——页面其它地方照常能点，问是否前往被拦的地址。
+            if let pending = tab.pendingRedirect {
+                redirectPromptView(pending)
+            }
         }
         // 自定义播放器：点网页视频后弹插件自己的播放页。
         .sheet(item: $tab.customPlayerRequest) { request in
             RemoteVideoPlayerSheet(request: request)
         }
-        // 一次性提示（自动跳转被拦截、自定义播放器解析不了等）。
+        // 一次性提示（翻译失败、自定义播放器解析不了等）。
         .alert("提示", isPresented: Binding(
             get: { tab.noticeMessage != nil },
             set: { if !$0 { tab.noticeMessage = nil } }
@@ -512,6 +524,53 @@ struct BrowsingPageView: View {
         } message: {
             Text(tab.noticeMessage ?? "")
         }
+    }
+
+    // MARK: 底部横幅（翻译进度 / 跳转询问）
+
+    private func translationBannerView(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            if tab.isTranslating {
+                ProgressView()
+                    .controlSize(.small)
+            }
+            Text(text)
+                .font(.subheadline)
+                .lineLimit(1)
+            Spacer()
+            if tab.isPageTranslated {
+                Button("恢复原文") { tab.toggleTranslation() }
+                    .font(.subheadline.bold())
+            }
+            Button(action: { tab.translationBanner = nil }) {
+                Image(systemName: "xmark")
+                    .font(.caption.bold())
+                    .foregroundColor(.secondary)
+            }
+            .accessibilityLabel("关闭翻译提示")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(Color.secondary.opacity(0.14))
+    }
+
+    private func redirectPromptView(_ pending: BrowserTab.PendingRedirect) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.uturn.forward")
+                .foregroundColor(.orange)
+            Text("网页试图跳转到 \(pending.displayText)，是否前往？")
+                .font(.subheadline)
+                .lineLimit(2)
+            Spacer()
+            Button("取消") { tab.cancelPendingRedirect() }
+                .font(.subheadline)
+            Button("前往") { tab.confirmPendingRedirect() }
+                .font(.subheadline.bold())
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.secondary.opacity(0.16))
+        .overlay(alignment: .top) { Divider() }
     }
 
     // MARK: 顶部导航条（v1.2.2：只留 返回 / 网址胶囊 / 刷新；标签切换在底部标签数里）
@@ -967,8 +1026,14 @@ struct MenuDrawerView: View {
         ) {
             captureLongScreenshot()
         }
-        DrawerTile(title: "网页翻译", systemImage: "character.book.closed", disabled: !canUsePage) {
-            translatePage()
+        DrawerTile(
+            title: tab.isPageTranslated ? "恢复原文" : "网页翻译",
+            systemImage: "character.book.closed",
+            disabled: !canUsePage || tab.isTranslating
+        ) {
+            // 原地翻译/恢复原文（像 Edge）：关抽屉，进度看页面底部横幅。
+            tab.toggleTranslation()
+            dismiss()
         }
         DrawerTile(title: "画中画播放", systemImage: "pip.enter", disabled: !canUsePage) {
             enterPictureInPicture()
@@ -1068,15 +1133,6 @@ struct MenuDrawerView: View {
             case .failure(let error):
                 menuMessage = "长截屏失败：\(error.localizedDescription)"
             }
-        }
-    }
-
-    /// 网页翻译：在新标签打开翻译后的页面（依赖翻译服务可用性）。
-    private func translatePage() {
-        if viewModel.openTranslation() {
-            dismiss()
-        } else {
-            menuMessage = "当前页面无法翻译。"
         }
     }
 

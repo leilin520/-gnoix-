@@ -28,6 +28,7 @@ struct SettingsView: View {
     @State private var adBlock: Bool = true
     @State private var blockRedirects: Bool = false
     @State private var customPlayer: Bool = false
+    @State private var homeTitle: String = ""
     @State private var usageBytes: Int64 = 0
     @State private var downloadedCount: Int = 0
     @State private var clearMessage: String = ""
@@ -63,6 +64,22 @@ struct SettingsView: View {
                     applyQuality(newValue)
                 }
                 Text("仅对 m3u8（HLS）有效：最高画质用最高码率 variant 并最高码率转码，省流量用最低码率 variant 并中等码率转码。直链 MP4 下载不受影响。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Section("主页") {
+                HStack {
+                    Text("主页标题")
+                    TextField("嗅探浏览器", text: $homeTitle)
+                        .multilineTextAlignment(.trailing)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .onChange(of: homeTitle) { newValue in
+                            applyHomeTitle(newValue)
+                        }
+                }
+                Text("首页上方显示的大字，改完立即生效；清空恢复默认“嗅探浏览器”。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -133,7 +150,7 @@ struct SettingsView: View {
                     .onChange(of: blockRedirects) { newValue in
                         applyBlockRedirects(newValue)
                     }
-                Text("网页自己发起的自动跳转（JS/meta 跳到别的站、或加载很久后同站乱跳）会被拦下并提示；点链接、表单、地址栏跳转不受影响。个别登录/支付流程可能受影响，遇到时关掉即可。")
+                Text("打开后，网页自己发起的跳转（JS/meta，跨站和同站都算）会被拦下，在页面底部询问是否前往；点链接、表单提交跳到别的站也会先问，同站点击和地址栏/书签跳转不受影响。个别登录/支付流程可能受影响，遇到时关掉即可。")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Toggle("自定义播放器", isOn: $customPlayer)
@@ -211,6 +228,11 @@ struct SettingsView: View {
             } else if let viewModel {
                 customPlayer = viewModel.customPlayerEnabled
             }
+            if let savedTitle = context.preferences.string(forKey: BrowserViewModel.prefHomeTitle) {
+                homeTitle = savedTitle
+            } else if let viewModel {
+                homeTitle = viewModel.homeTitle == "嗅探浏览器" ? "" : viewModel.homeTitle
+            }
             backgroundThumbnail = viewModel?.backgroundImage
                 ?? HomeBackground.loadImage(from: context.storage.dataDirectory)
             refreshUsage()
@@ -272,6 +294,17 @@ struct SettingsView: View {
             viewModel.setCustomPlayerEnabled(enabled)
         } else {
             context.preferences.set(enabled ? "on" : "off", forKey: BrowserViewModel.prefCustomPlayer)
+        }
+    }
+
+    private func applyHomeTitle(_ title: String) {
+        if let viewModel {
+            viewModel.setHomeTitle(title)
+        } else {
+            context.preferences.set(
+                title.trimmingCharacters(in: .whitespacesAndNewlines),
+                forKey: BrowserViewModel.prefHomeTitle
+            )
         }
     }
 

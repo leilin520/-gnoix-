@@ -18,8 +18,11 @@
 //
 //  v1.4.1：长按菜单加“画中画”（长按脚本给目标 <video> 打标记，菜单点画中画
 //  就把那个视频切到小窗；blob:/MSE 拼流没有可下载地址时也弹菜单，只有画中画）。
-//  另挂一个点按观察手势（不吞触摸）：给自动跳转拦截报“用户刚点过页面”，
-//  点按触发的跳转放行、页面自己发起的自动跳转拦下。
+//
+//  v1.4.2：再挂一个右缘左滑手势（edges = .right）：向左滑过明显距离且
+//  以水平为主才触发——前进一页（没有前进历史就不做事），与左缘右滑对称。
+//  v1.4.1 的点按观察手势已去掉：自动跳转拦截改成“拦下并在底部询问”后
+//  不再需要点按额度。
 //
 
 import SwiftUI
@@ -59,11 +62,13 @@ struct WebViewContainer: UIViewRepresentable {
             longPress.delegate = context.coordinator
             webView.addGestureRecognizer(longPress)
         }
-        // 左缘右滑：回上一页 / 已在第一页再右滑回主页。同样防重复挂。
-        let edgePanInstalled = webView.gestureRecognizers?.contains {
-            $0 is UIScreenEdgePanGestureRecognizer && $0.delegate is Coordinator
+        // 左缘右滑：回上一页 / 已在第一页再右滑回主页。同样防重复挂
+        // （按 edges 区分左右两个边缘手势，别把右缘的当左缘已挂）。
+        let leftEdgeInstalled = webView.gestureRecognizers?.contains {
+            guard let edge = $0 as? UIScreenEdgePanGestureRecognizer else { return false }
+            return edge.edges == .left && edge.delegate is Coordinator
         } ?? false
-        if !edgePanInstalled {
+        if !leftEdgeInstalled {
             let edgePan = UIScreenEdgePanGestureRecognizer(
                 target: context.coordinator,
                 action: #selector(Coordinator.handleEdgePan(_:))
@@ -72,20 +77,19 @@ struct WebViewContainer: UIViewRepresentable {
             edgePan.delegate = context.coordinator
             webView.addGestureRecognizer(edgePan)
         }
-        // 点按观察（v1.4.1）：只记录“用户刚点过页面”，给自动跳转拦截判断
-        // 点按触发的跳转。不吞触摸、与页面手势共存，滚动不触发（点按手势
-        // 只认轻点，滑动会被判失败）。
-        let tapInstalled = webView.gestureRecognizers?.contains {
-            $0 is UITapGestureRecognizer && $0.delegate is Coordinator
+        // 右缘左滑（v1.4.2）：前进一页，与左缘右滑对称。
+        let rightEdgeInstalled = webView.gestureRecognizers?.contains {
+            guard let edge = $0 as? UIScreenEdgePanGestureRecognizer else { return false }
+            return edge.edges == .right && edge.delegate is Coordinator
         } ?? false
-        if !tapInstalled {
-            let tap = UITapGestureRecognizer(
+        if !rightEdgeInstalled {
+            let edgePan = UIScreenEdgePanGestureRecognizer(
                 target: context.coordinator,
-                action: #selector(Coordinator.handleTap(_:))
+                action: #selector(Coordinator.handleRightEdgePan(_:))
             )
-            tap.cancelsTouchesInView = false
-            tap.delegate = context.coordinator
-            webView.addGestureRecognizer(tap)
+            edgePan.edges = .right
+            edgePan.delegate = context.coordinator
+            webView.addGestureRecognizer(edgePan)
         }
         return webView
     }
@@ -102,6 +106,8 @@ struct WebViewContainer: UIViewRepresentable {
         private var lastPoint: CGPoint = .zero
         /// 本次左缘右滑是否已触发过（一次手势只触发一次回退）。
         private var edgePanTriggered = false
+        /// 本次右缘左滑是否已触发过（一次手势只触发一次前进）。
+        private var rightEdgePanTriggered = false
 
         init(tab: BrowserTab) {
             self.tab = tab
@@ -113,13 +119,6 @@ struct WebViewContainer: UIViewRepresentable {
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
             true
-        }
-
-        /// 点按观察（v1.4.1）：记录点按时刻，供自动跳转拦截放行
-        /// 点按触发的跳转（额度一次性，见 BrowserTab.noteUserTouch）。
-        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
-            guard recognizer.state == .ended else { return }
-            tab?.noteUserTouch()
         }
 
         @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
@@ -175,6 +174,32 @@ struct WebViewContainer: UIViewRepresentable {
                 edgeSwipeBack(in: tab)
             default:
                 edgePanTriggered = false
+            }
+        }
+
+        // MARK: - 右缘左滑前进（v1.4.2）
+
+        /// 右缘左滑：滑过明显距离且以水平向左为主才触发（不误触滚动/点按），
+        /// 一次手势只触发一次；没有前进历史就不做事。
+        @objc func handleRightEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+            guard let tab, let view = recognizer.view else { return }
+            switch recognizer.state {
+            case .began:
+                rightEdgePanTriggered = false
+            case .changed:
+                guard !rightEdgePanTriggered else { return }
+                let translation = recognizer.translation(in: view)
+                guard translation.x < -70, abs(translation.x) > abs(translation.y) * 1.5 else { return }
+                rightEdgePanTriggered = true
+                // 有 Sheet/菜单打开时不触发（与左缘右滑同一双保险）。
+                if let window = tab.webView.window,
+                   let root = window.rootViewController,
+                   root.presentedViewController != nil {
+                    return
+                }
+                tab.goForwardIfPossible()
+            default:
+                rightEdgePanTriggered = false
             }
         }
 

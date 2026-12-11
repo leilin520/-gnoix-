@@ -53,14 +53,37 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     @Published private(set) var findCurrentIndex: Int = -1
     /// 自定义播放器待播请求（浏览页据此弹播放页）。
     @Published var customPlayerRequest: CustomPlayerRequest?
-    /// 一次性提示（自动跳转被拦截、自定义播放器解析不了等），浏览页弹 alert。
+    /// 一次性提示（自定义播放器解析不了、翻译失败等），浏览页弹 alert。
     @Published var noticeMessage: String?
+    /// 自动跳转拦截待确认的跳转（v1.4.2）：浏览页底部横幅问“是否前往”，
+    /// 前往/取消/换页/回主页/切标签时清除；新拦截替换旧的（只问最近一次）。
+    @Published private(set) var pendingRedirect: PendingRedirect?
+    /// 当前页面是否已原地翻译（抽屉瓷贴据此显示“网页翻译/恢复原文”）。
+    @Published private(set) var isPageTranslated: Bool = false
+    /// 翻译进行中（防重复点；抽屉瓷贴置灰）。
+    @Published private(set) var isTranslating: Bool = false
+    /// 翻译进度/完成横幅（浏览页底部，非模态；完成时带“恢复原文”按钮）。
+    @Published var translationBanner: String?
 
     /// 标签卡显示的标题：有标题用标题，否则用域名，没有页面时显示“起始页”。
     var displayTitle: String {
         if !pageTitle.isEmpty { return pageTitle }
         if let host = currentURL?.host, !host.isEmpty { return host }
         return "起始页"
+    }
+
+    /// 一次被自动跳转拦截拦下的导航，等用户在底部横幅确认是否前往。
+    struct PendingRedirect: Identifiable {
+        let id = UUID()
+        let url: URL
+        /// 横幅显示用：host + 路径（太长截断）。
+        var displayText: String {
+            let host = url.host ?? url.absoluteString
+            let path = url.path
+            if path.isEmpty || path == "/" { return host }
+            let shown = host + path
+            return shown.count > 48 ? String(shown.prefix(48)) + "…" : shown
+        }
     }
 
     // MARK: - 内部
@@ -96,8 +119,6 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     // MARK: 自动跳转拦截状态（v1.4.1 重写启发式，见 decidePolicyFor 注释）
     /// 最近一次提交的主框架页面 host（nil = 本标签还没提交过任何页面）。
     private var committedHost: String?
-    /// 当前页面提交时间（同站跳转宽限判断用）。
-    private var committedAt: Date?
     /// 是否有主框架导航正在 provisional 阶段（已开始、未提交）。
     /// 用户/应用发起的导航在提交前的服务端跳转链靠它放行；
     /// 页面提交之后 JS/meta 发起的跳转不在 provisional 里，要单独判断。
@@ -110,17 +131,11 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     /// 这类导航 navigationType 也是 .other，必须显式标记，否则会被误拦。
     /// 提交后清除；超时（30 秒没提交）视为失效。
     private var pendingAppNavigationAt: Date?
-    /// 用户点按放行额度：点按页面后 1.2 秒内的第一次主框架导航视为
-    /// 点按触发（按钮 JS 跳转等）；用掉即清，点链接/表单/应用加载也清，
-    /// 避免“点链接进新页、新页立刻 JS 跳广告站”被额度放行（v1.4.0 的洞）。
-    private var touchAllowanceAt: Date?
-    /// 表单提交后的一次跨站跳转宽限（支付/登录网关 JS 跳转），15 秒内有效、用掉即清。
-    private var formRedirectGraceUntil: Date?
-    /// 本标签累计拦截次数（提示里带上，让用户确认拦截真的在工作）。
+    /// 本标签累计拦截次数（只记日志，确认拦截在工作）。
     private var blockedRedirectCount = 0
-    /// 自动跳转拦截提示节流（避免广告脚本反复跳转时 alert 刷屏；
-    /// 第一次必提示，之后 5 秒内不重复弹，计数照常累加）。
-    private var lastRedirectNoticeAt: Date?
+    /// 翻译代次：换页/回主页时递增，翻译结果回来时对不上就丢弃，
+    /// 避免把上一页的译文写进新页面。
+    private var translationGeneration = 0
 
     /// 桌面模式 UA（macOS Safari）。只改 UA 字符串，触摸/视口仍是手机的，
     /// 个别站点还会按屏幕宽度给手机版，属 UA 切换的固有限制。
@@ -227,8 +242,10 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     }
 
     /// 自动跳转拦截（只记状态，导航代理里判断）。
+    /// 关掉开关时把待确认的横幅一并清掉，不留悬空提示。
     func setBlockRedirects(_ enabled: Bool) {
         blockRedirectsEnabled = enabled
+        if !enabled { pendingRedirect = nil }
     }
 
     /// 重建注入脚本集：XHR/fetch 嗅探钩子（全框架）+ 自定义播放器监听
@@ -266,20 +283,17 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         // navigationType 是 .other，自动跳转拦截要靠这个标记放行，
         // 否则从已加载页面点书签跳到别的站会被误拦。
         pendingAppNavigationAt = Date()
-        touchAllowanceAt = nil
         webView.load(URLRequest(url: url))
-    }
-
-    /// 用户点按了页面（WebViewContainer 的点按观察手势回调，不吞触摸）。
-    /// 给自动跳转拦截一个一次性放行额度：点按后 1.2 秒内的第一次主框架
-    /// 导航视为点按触发（按钮 JS 跳转）；额度被任何用户/应用发起的导航
-    /// 用掉后即失效，新页面随后自动跳转不再被额度放行。
-    func noteUserTouch() {
-        touchAllowanceAt = Date()
     }
 
     func goBack() { webView.goBack() }
     func goForward() { webView.goForward() }
+
+    /// 右缘左滑前进（v1.4.2）：有前进历史才前进，没有就什么都不做。
+    func goForwardIfPossible() {
+        guard webViewCreated, webView.canGoForward else { return }
+        webView.goForward()
+    }
     func reload() { webView.reload() }
 
     /// 回退一页；已在从主页打开的第一个页面时直接回主页，不跨过主页边界
@@ -302,6 +316,30 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         isShowingHome = true
         homeBoundaryBackCount = nil
         pendingHomeBoundaryCapture = false
+        // 回主页：待确认跳转与翻译横幅都不该留到下一次浏览。
+        pendingRedirect = nil
+        translationGeneration += 1
+        isTranslating = false
+        isPageTranslated = false
+        translationBanner = nil
+    }
+
+    /// 清掉待确认的跳转横幅（切标签时由 ViewModel 调用）。
+    func clearRedirectPrompt() {
+        pendingRedirect = nil
+    }
+
+    /// 底部横幅点“前往”：按应用发起的加载打开被拦的地址
+    /// （load() 打标记，不会被拦截再次拦下问一遍）。
+    func confirmPendingRedirect() {
+        guard let pending = pendingRedirect else { return }
+        pendingRedirect = nil
+        load(pending.url)
+    }
+
+    /// 底部横幅点“取消”：留在当前页。
+    func cancelPendingRedirect() {
+        pendingRedirect = nil
     }
 
     /// 地址栏提交：像网址就直访，否则按当前搜索引擎搜索。
@@ -361,102 +399,80 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
     // MARK: - WKNavigationDelegate
 
-    /// 自动跳转拦截（v1.4.1 重写，默认关）：开关打开时，页面自己发起的
-    /// （JS location / meta refresh）主框架跳转被拦下并提示。
+    /// 自动跳转拦截（v1.4.2 按用户要求改成“拦下并在页面底部询问”，默认关）：
+    /// 开关打开时，页面自己发起的主框架跳转（JS location / meta refresh，
+    /// 跨站和同站都算）一律拦下，在页面底部横幅问“是否前往”，
+    /// 点“前往”才打开、点“取消”留在原页（见 pendingRedirect）。
+    /// 点链接跳到别的站、表单提交到别的站同样先问——视频站的点按劫持
+    /// 遮罩就是跨站的点链接跳转，不问的话用户会觉得拦截没生效；
+    /// 同站的点链接/表单不问，站内浏览保持顺畅。
+    /// 表单跨站也问的取舍：支付/登录网关多一次确认，但功能是用户主动
+    /// 打开的，“拦截一切”语义一致；注意点“前往”是重新按地址打开，
+    /// 表单的 POST 数据不会重放，个别支付流程可能因此失败，关开关即可。
     ///
-    /// v1.4.0 没生效的原因（两个洞 + 一个误伤）：
-    ///  1. 只拦“加载完成之后”的跳转——自动跳转大多在加载中（didFinish 之前）
-    ///     就触发，全部放行；
-    ///  2. “点链接后 2 秒内放行”——点链接进视频页、新页立刻 JS 跳广告站，
-    ///     正好落在 2 秒窗口里被放行；
-    ///  3. 应用发起的加载（书签/地址栏）navigationType 也是 .other，
-    ///     从已加载页面跳别的站反而可能被误拦。
-    ///
-    /// 新启发式（按顺序判断）：
-    ///  - 子框架导航永不拦（iframe 合法跨站加载，广告 iframe 归广告拦截管）；
-    ///  - 点链接/表单/前进后退/刷新永远放行（用户或应用明确发起）；
-    ///    点链接与表单同时用掉点按额度，表单另给一次 15 秒跨站宽限
-    ///    （支付/登录网关的 JS 跳转）；
-    ///  - 应用发起的加载（load() 标记）及其提交前的服务端跳转链放行；
-    ///  - 用户/应用发起的导航在提交前的跳转链（provisional 阶段的 .other，
-    ///    如短链接 302、www 跳转）放行——JS 在提交前跑不起来，
-    ///    提交前能发生的只有服务端链；
-    ///  - 页面已提交之后，.other 跳转逐项判断：
-    ///    跨站：只有点按额度（点按后 1.2 秒内第一次导航）或表单宽限能放行，
-    ///    其余一律拦（加载中触发的也拦，不等 didFinish）；
-    ///    同站：提交后 10 秒内放行（登录后 JS 跳转等），或点按额度/表单宽限
-    ///    放行；超过 10 秒、无点按的同站自动跳转拦下
-    ///    （会话超时跳登录页这类会被拦，提示里说明可关开关）。
-    /// 取舍：点按劫持（点播放键被遮罩层带去广告站）与正常按钮跳转无法区分，
-    /// 点按额度会放行第一次；非 http/https 协议跳转不拦（深链等）。
+    /// 永不拦：子框架、后退/前进/刷新、应用发起的加载（地址栏/书签/
+    /// 历史/常用网址/横幅“前往”，load() 打标记）及其提交前的服务端
+    /// 跳转链、同文档 #fragment 跳转、非 http/https 协议（深链等）。
+    /// 本标签首个页面提交前的跳转链也放行（首屏的 www/短链 302）。
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
-        // 子框架不拦，也不消耗任何放行额度。
+        // 子框架不拦（iframe 合法跨站加载，广告 iframe 归广告拦截管）。
         guard isMainFrame else {
             decisionHandler(.allow)
             return
         }
-        switch navigationAction.navigationType {
-        case .linkActivated, .formSubmitted, .formResubmitted, .backForward, .reload:
-            // 用户/应用明确发起：放行，并用掉点按额度
-            // （新页面随后的自动跳转不能再借这次点按放行）。
-            touchAllowanceAt = nil
-            if navigationAction.navigationType == .formSubmitted
-                || navigationAction.navigationType == .formResubmitted {
-                formRedirectGraceUntil = Date().addingTimeInterval(15)
-            }
+        // 开关关着：全部放行（与没有这个功能时完全一致）。
+        guard blockRedirectsEnabled else {
             provisionalWasInitiated = true
             decisionHandler(.allow)
             return
-        case .other:
+        }
+        // 后退/前进/刷新：用户或应用明确发起，永不拦。
+        switch navigationAction.navigationType {
+        case .backForward, .reload:
+            provisionalWasInitiated = true
+            decisionHandler(.allow)
+            return
+        case .linkActivated, .formSubmitted, .formResubmitted, .other:
             break
         @unknown default:
             decisionHandler(.allow)
             return
         }
-
-        // 以下只剩 .other（JS/meta 跳转，或应用 load() 发起的加载）。
-        guard blockRedirectsEnabled,
-              let target = navigationAction.request.url,
+        guard let target = navigationAction.request.url,
               target.scheme == "http" || target.scheme == "https",
               let targetHost = target.host
         else {
-            // 开关关着/非 http(s)：放行。应用加载标记照常在提交时清除。
+            // 非 http/https（深链、tel: 等）不拦。
             provisionalWasInitiated = true
             decisionHandler(.allow)
             return
         }
-
-        let now = Date()
-
-        // 应用发起的加载（地址栏/书签/历史等）及其跳转链：放行。
+        // 应用发起的加载（地址栏/书签/历史/横幅“前往”等）及其跳转链：放行。
         if let pendingAt = pendingAppNavigationAt,
-           now.timeIntervalSince(pendingAt) < 30 {
+           Date().timeIntervalSince(pendingAt) < 30 {
             provisionalWasInitiated = true
             decisionHandler(.allow)
             return
         }
         pendingAppNavigationAt = nil
-
         // 用户/应用发起的导航提交前的服务端跳转链：放行
-        // （JS 在提交前跑不起来，这阶段的 .other 只能是服务端链）。
+        // （JS 在提交前跑不起来，这阶段只能是服务端链，如短链 302）。
         if provisionalInFlight, provisionalWasInitiated {
             decisionHandler(.allow)
             return
         }
-
         // 本标签还没提交过任何页面（首个页面还在路上）：放行。
         guard let committedHost else {
             provisionalWasInitiated = true
             decisionHandler(.allow)
             return
         }
-
-        // 同文档跳转（只改 #fragment，SPA 锚点/路由）：放行，不算自动跳转。
+        // 同文档跳转（只改 #fragment，SPA 锚点/路由）：放行，不算跳转。
         if let current = webView.url,
            target.scheme == current.scheme,
            targetHost == current.host,
@@ -465,56 +481,32 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
             decisionHandler(.allow)
             return
         }
-
-        // 点按额度：点按后 1.2 秒内的第一次主框架导航视为点按触发。
-        let hasTouchAllowance = touchAllowanceAt.map {
-            now.timeIntervalSince($0) < 1.2
-        } ?? false
-        // 表单宽限：表单提交后 15 秒内的一次跨站跳转（网关流程）。
-        let hasFormGrace = formRedirectGraceUntil.map { now < $0 } ?? false
-
-        if targetHost != committedHost {
-            // 跨站：只有点按额度或表单宽限能放行，其余拦
-            // （含加载中触发的，不再等 didFinish）。
-            if hasTouchAllowance || hasFormGrace {
-                touchAllowanceAt = nil
-                formRedirectGraceUntil = nil
+        switch navigationAction.navigationType {
+        case .linkActivated, .formSubmitted, .formResubmitted:
+            // 点链接/表单：同站直接放行（站内浏览顺畅）；
+            // 跨站先问（点按劫持遮罩就是跨站的点链接跳转）。
+            if targetHost == committedHost {
                 provisionalWasInitiated = true
                 decisionHandler(.allow)
-                return
+            } else {
+                promptRedirect(to: target, fromHost: committedHost)
+                decisionHandler(.cancel)
             }
-            blockRedirect(targetHost: targetHost, fromHost: committedHost)
+        default:
+            // 页面自己发起的跳转（JS/meta）：跨站同站都拦下询问，
+            // 没有任何静默放行窗口。
+            promptRedirect(to: target, fromHost: committedHost)
             decisionHandler(.cancel)
-            return
         }
-
-        // 同站：提交后 10 秒内放行（登录后跳转等），点按/表单也放行；
-        // 更久之后无点按的同站自动跳转拦下。
-        let withinCommitGrace = committedAt.map {
-            now.timeIntervalSince($0) < 10
-        } ?? false
-        if withinCommitGrace || hasTouchAllowance || hasFormGrace {
-            if hasTouchAllowance { touchAllowanceAt = nil }
-            if hasFormGrace { formRedirectGraceUntil = nil }
-            provisionalWasInitiated = true
-            decisionHandler(.allow)
-            return
-        }
-        blockRedirect(targetHost: targetHost, fromHost: committedHost)
-        decisionHandler(.cancel)
     }
 
-    /// 拦下一次自动跳转：计数 + 日志 + 提示（第一次必提示，
-    /// 之后 5 秒内不重复弹，计数照常累加并在下次提示里带上）。
-    private func blockRedirect(targetHost: String, fromHost: String) {
+    /// 拦下一次跳转：计数 + 日志 + 底部横幅询问是否前往。
+    /// 横幅已在时替换成最新目的地（只问最近一次，不排队弹一串）。
+    private func promptRedirect(to target: URL, fromHost: String) {
         blockedRedirectCount += 1
-        logger.log("已拦截自动跳转：\(fromHost) -> \(targetHost)（累计 \(blockedRedirectCount) 次）",
+        logger.log("已拦截跳转并询问：\(fromHost) -> \(target.absoluteString)（累计 \(blockedRedirectCount) 次）",
                    level: .warn, tag: "VideoSnifferBrowser")
-        if lastRedirectNoticeAt == nil
-            || Date().timeIntervalSince(lastRedirectNoticeAt!) > 5 {
-            lastRedirectNoticeAt = Date()
-            noticeMessage = "已拦截网页自动跳转到 \(targetHost)（本标签累计拦截 \(blockedRedirectCount) 次）。如影响正常使用，可在菜单的“更多工具”或设置里关闭“自动跳转拦截”。"
-        }
+        pendingRedirect = PendingRedirect(url: target)
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -549,7 +541,12 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         provisionalWasInitiated = false
         pendingAppNavigationAt = nil
         committedHost = webView.url?.host
-        committedAt = Date()
+        // 换了页面：旧页面的待确认跳转与翻译状态都不再适用。
+        pendingRedirect = nil
+        translationGeneration += 1
+        isTranslating = false
+        isPageTranslated = false
+        translationBanner = nil
         // 本次会话的第一个页面提交：此刻 backList 里全是主页之前的旧页面，
         // 条数即回退边界（例：页面5→主页→页面1 提交时 backList=[页面5]，
         // 边界=1；退到页面1 时条数=1，不再 goBack，直接回主页）。
@@ -848,6 +845,161 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
                 completion(.success((url: saved, truncated: truncated)))
             }
         }
+    }
+
+    // MARK: - 网页翻译（v1.4.2，原地翻译，像 Edge）
+
+    /// 抽屉“网页翻译/恢复原文”：未翻译时收集页面文字节点、批量送翻译
+    /// 接口（火山为主、微软备用，见 PageTranslator）、译文写回原节点，
+    /// 版式不动；已翻译时再点一次恢复原文（原文存在 JS 里，不用联网）。
+    /// 翻译失败（接口不可达/鉴权失败）弹提示且页面保持原样，
+    /// 不再新开标签打开翻译网页。页面文字只在用户点翻译时发给翻译接口。
+    func toggleTranslation() {
+        guard webViewCreated, !isTranslating else { return }
+        if isPageTranslated {
+            webView.evaluateJavaScript(PageScripts.translateRestore) { [weak self] _, _ in
+                guard let self else { return }
+                self.isPageTranslated = false
+                self.translationBanner = nil
+            }
+            return
+        }
+        isTranslating = true
+        translationBanner = "正在翻译…"
+        translationGeneration += 1
+        let generation = translationGeneration
+        let pageURL = currentURL
+        webView.evaluateJavaScript(PageScripts.translateCollect) { [weak self] result, error in
+            guard let self else { return }
+            guard generation == self.translationGeneration else { return }
+            if let error {
+                self.finishTranslationFailure("收集页面文字失败：\(error.localizedDescription)")
+                return
+            }
+            guard let json = result as? String,
+                  let data = json.data(using: .utf8),
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let texts = dict["texts"] as? [String],
+                  !texts.isEmpty
+            else {
+                self.finishTranslationFailure("这个页面没有找到可翻译的文字。")
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.translateAndApply(
+                    texts: texts,
+                    generation: generation,
+                    pageURL: pageURL
+                )
+            }
+        }
+    }
+
+    /// 去重 + 分批翻译 + 写回。重复文字（导航栏等）只翻一次；
+    /// 单条超长文字切段翻译再拼回；每批 ≤50 条、总字符 ≤4500。
+    private func translateAndApply(texts: [String], generation: Int, pageURL: URL?) async {
+        // 去重：相同文字只送一次。
+        var uniqueTexts: [String] = []
+        var uniqueIndexByText: [String: Int] = [:]
+        for text in texts where uniqueIndexByText[text] == nil {
+            uniqueIndexByText[text] = uniqueTexts.count
+            uniqueTexts.append(text)
+        }
+        // 超长单条切段（接口单条有长度上限），记录每条由哪几段拼成。
+        var segments: [String] = []
+        var segmentRanges: [Range<Int>] = []
+        for text in uniqueTexts {
+            let start = segments.count
+            segments.append(contentsOf: Self.splitForTranslation(text))
+            segmentRanges.append(start..<segments.count)
+        }
+        // 分批：每批 ≤50 段、总字符 ≤4500，逐批请求并报进度。
+        var batches: [[String]] = []
+        var currentBatch: [String] = []
+        var currentChars = 0
+        for segment in segments {
+            if !currentBatch.isEmpty,
+               currentBatch.count >= 50 || currentChars + segment.count > 4500 {
+                batches.append(currentBatch)
+                currentBatch = []
+                currentChars = 0
+            }
+            currentBatch.append(segment)
+            currentChars += segment.count
+        }
+        if !currentBatch.isEmpty { batches.append(currentBatch) }
+
+        do {
+            var translatedSegments: [String] = []
+            for (index, batch) in batches.enumerated() {
+                if batches.count > 1 {
+                    translationBanner = "正在翻译…（\(index + 1)/\(batches.count)）"
+                }
+                let translated = try await PageTranslator.shared.translateBatch(batch)
+                translatedSegments.append(contentsOf: translated)
+            }
+            // 翻译期间换了页面就丢弃，别把译文写进新页面。
+            guard generation == translationGeneration, currentURL == pageURL else {
+                isTranslating = false
+                translationBanner = nil
+                return
+            }
+            let translatedUnique = segmentRanges.map { range in
+                translatedSegments[range].joined()
+            }
+            let translations = texts.map { text in
+                translatedUnique[uniqueIndexByText[text] ?? 0]
+            }
+            webView.callAsyncJavaScript(
+                PageScripts.translateApply,
+                arguments: ["translations": translations],
+                in: nil,
+                in: .page
+            ) { [weak self] result in
+                guard let self, generation == self.translationGeneration else { return }
+                self.isTranslating = false
+                switch result {
+                case .success:
+                    self.isPageTranslated = true
+                    self.translationBanner = "已翻译为简体中文"
+                    self.logger.log("网页翻译完成：\(texts.count) 个文字节点",
+                                    level: .info, tag: "VideoSnifferBrowser")
+                case .failure(let error):
+                    self.finishTranslationFailure("译文写回页面失败：\(error.localizedDescription)")
+                }
+            }
+        } catch {
+            guard generation == translationGeneration else { return }
+            finishTranslationFailure(
+                "网页翻译失败：\(error.localizedDescription)。页面没有改动，可稍后重试。"
+            )
+        }
+    }
+
+    private func finishTranslationFailure(_ message: String) {
+        isTranslating = false
+        translationBanner = nil
+        noticeMessage = message
+        logger.log(message, level: .warn, tag: "VideoSnifferBrowser")
+    }
+
+    /// 把超长文字切成 ≤4000 字符的段（尽量在空白处切，段尾空白保留，
+    /// 拼回时不丢字）。短文字原样一段。
+    private static func splitForTranslation(_ text: String) -> [String] {
+        guard text.count > 4000 else { return [text] }
+        var parts: [String] = []
+        var rest = Substring(text)
+        while rest.count > 4000 {
+            let limit = rest.index(rest.startIndex, offsetBy: 4000)
+            let window = rest[..<limit]
+            let cut = window.lastIndex(where: { $0 == " " || $0 == "\n" })
+                .map { rest.index(after: $0) } ?? limit
+            parts.append(String(rest[..<cut]))
+            rest = rest[cut...]
+        }
+        if !rest.isEmpty { parts.append(String(rest)) }
+        return parts
     }
 
     // MARK: - 画中画（v1.3.0）
