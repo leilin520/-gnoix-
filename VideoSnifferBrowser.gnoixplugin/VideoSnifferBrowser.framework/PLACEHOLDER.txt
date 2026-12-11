@@ -1,0 +1,13 @@
+占位说明
+========
+
+这里本应是编译好的 VideoSnifferBrowser.framework 目录。
+
+本机 Linux 环境无法编译 iOS framework，所以骨架包里只有这个占位文件。
+按 README.md 的步骤在 Mac + Xcode 上编译后，把生成的
+VideoSnifferBrowser.framework 整个目录放在这里（与 manifest.json 同级），
+再把 .gnoixplugin 目录整体导入 Gnoix。
+
+framework 目录内应包含：
+  VideoSnifferBrowser   （可执行文件，manifest.json 的 binaryPath 指向它）
+  Info.plist            （Xcode 编译 framework 时自动生成）
