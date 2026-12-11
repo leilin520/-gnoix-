@@ -703,11 +703,14 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     /// AVFoundation 错误（描述、code、domain）带出来，不再只报一句笼统的“无法播放”。
     /// v1.2.2：合并临时文件已改名 .ts（.tmp 时 AVFoundation 不按 TS 解析、报 0 轨道）；
     /// 这里再补一个 video/mp2t 的 MIME 提示（iOS 17+ 才有这个 key）双保险。
+    /// 注意：AVURLAssetOutOfBandMIMETypeKey 和 AVURLAssetHTTPHeaderFieldsKey 一样，
+    /// SDK 里没有公开的 Swift 常量（CI 报 cannot find in scope），只能用字符串字面量，
+    /// AVFoundation 按名字读这个 key。
     private func exportLocalTS(_ tsURL: URL, to dest: URL, presetName: String, taskID: UUID) async throws {
         var options: [String: Any] = [:]
         options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": Self.userAgent]
         if #available(iOS 17.0, *) {
-            options[AVURLAssetOutOfBandMIMETypeKey] = "video/mp2t"
+            options["AVURLAssetOutOfBandMIMETypeKey"] = "video/mp2t"
         }
         let asset = AVURLAsset(url: tsURL, options: options)
         // 预检：资产必须可播且有轨道；否则导出一定失败，直接报真实原因。
