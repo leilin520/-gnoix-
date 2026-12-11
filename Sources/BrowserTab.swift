@@ -75,7 +75,9 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
-        webView.allowsBackForwardNavigationGestures = true
+        // v1.2.2：不用 WKWebView 自带的左右滑前进/后退手势，改由 WebViewContainer
+        // 的左缘右滑手势处理（回上一页；已在第一页再右滑回主页），避免两个手势打架。
+        webView.allowsBackForwardNavigationGestures = false
         self.webViewCreated = true
 
         // 加载进度 KVO（在这里建：WebView 第一次被用到时才建观察）。

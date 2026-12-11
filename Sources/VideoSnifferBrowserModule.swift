@@ -17,7 +17,7 @@ public final class VideoSnifferBrowserModule: GnoixModule {
         title: "嗅探浏览器",
         iconSystemName: "globe",
         order: 100,
-        version: "1.2.1"
+        version: "1.2.2"
     )
 
     /// 下载视频需要写较大缓存，向宿主声明该能力。

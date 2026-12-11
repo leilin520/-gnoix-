@@ -24,6 +24,12 @@
 //  - 解密后做魔数校验（TS 首字节 0x47）：IV/密钥错了立刻发现，不拼垃圾文件。
 //  - 转码前先预检（可播 + 有轨道），再依次试三个预设（用户预设 → Passthrough
 //    → 中等画质），失败带出底层 AVFoundation 错误的描述、code、domain。
+//  v1.2.2 的教训（转码还是失败、只剩 .ts，合并文件 737 MB 却报 0 条轨道）：
+//  - 合并临时文件叫 hls-<uuid>.tmp，AVFoundation 按扩展名/UTI 判断容器，
+//    .tmp 是通用数据，根本不跑 MPEG-TS 解析器，于是“没有可播放的轨道”。
+//    临时文件改叫 .ts 并放进 Downloads/tmp/ 子目录（不进“已下载”列表），
+//    转码时再补一个 video/mp2t 的 MIME 提示（iOS 17+）。
+//    存下来的 .ts 本身一直是好的——它被改名后就能播，问题只出在临时文件名。
 //
 //  注意：
 //  - AVURLAssetHTTPHeaderFieldsKey 在 SDK 里没有公开的 Swift 常量
@@ -334,6 +340,15 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         try? FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
     }
 
+    /// HLS 合并临时文件目录（Downloads/tmp/，需要时创建）。
+    /// 临时文件放子目录里，进行中/残留的合并文件不会出现在“已下载”列表；
+    /// 成功后从子目录 move 到 Downloads/ 改名落盘（同卷，移动没问题）。
+    private func ensureTmpDirectory() -> URL {
+        let dir = downloadsDirectory.appendingPathComponent("tmp", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     // MARK: - 入口
 
     /// 按类型分流：m3u8 走手动 HLS 下载，其余走直链下载。
@@ -479,8 +494,12 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         // 单例保证 Task 不随界面/模块销毁而消失（取消只来自用户点“取消”）。
         let job = Task { @MainActor [weak self] in
             guard let self else { return }
-            let tempURL = self.downloadsDirectory
-                .appendingPathComponent("hls-\(taskID.uuidString).tmp")
+            // 临时文件放 Downloads/tmp/ 子目录、扩展名 .ts：
+            // - .ts 扩展名让 AVFoundation 按 MPEG-TS 解析合并文件（叫 .tmp 时
+            //   它按通用数据处理，报 0 条轨道，转码必然失败——v1.2.2 的根因）；
+            // - 子目录让进行中/残留的临时文件不出现在“已下载”列表里。
+            let tempURL = self.ensureTmpDirectory()
+                .appendingPathComponent("hls-\(taskID.uuidString).ts")
             self.tempFiles[taskID] = tempURL
             defer {
                 // 成功路径里临时文件已被移走；失败/取消时这里兜底清理。
@@ -682,15 +701,21 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     /// 远端导出路径已由手动下载取代，这里对本地文件不起作用，仅保留该修复不丢失。
     /// v1.2.1：先预检（可播 + 有轨道），再依次试三个预设；失败时把底层
     /// AVFoundation 错误（描述、code、domain）带出来，不再只报一句笼统的“无法播放”。
+    /// v1.2.2：合并临时文件已改名 .ts（.tmp 时 AVFoundation 不按 TS 解析、报 0 轨道）；
+    /// 这里再补一个 video/mp2t 的 MIME 提示（iOS 17+ 才有这个 key）双保险。
     private func exportLocalTS(_ tsURL: URL, to dest: URL, presetName: String, taskID: UUID) async throws {
         var options: [String: Any] = [:]
         options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": Self.userAgent]
+        if #available(iOS 17.0, *) {
+            options[AVURLAssetOutOfBandMIMETypeKey] = "video/mp2t"
+        }
         let asset = AVURLAsset(url: tsURL, options: options)
         // 预检：资产必须可播且有轨道；否则导出一定失败，直接报真实原因。
+        // 附带文件头 32 字节的十六进制：再失败时截图就能看出容器到底是什么。
         let playable = (try? await asset.load(.isPlayable)) ?? false
         let tracks = (try? await asset.load(.tracks)) ?? []
         guard playable, !tracks.isEmpty else {
-            let detail = "合并后的文件没有可播放的音视频轨道（共 \(tracks.count) 条轨道）：可能分片解密错误（IV/密钥不对）或容器不是 MPEG-TS"
+            let detail = "合并后的文件没有可播放的音视频轨道（共 \(tracks.count) 条轨道，文件头：\(Self.fileHeaderHex(tsURL))）：可能分片解密错误（IV/密钥不对）或容器不是 MPEG-TS"
             throw DownloadError.unplayableAsset(detail)
         }
         // 依次尝试：用户预设 → Passthrough（不重编码、只重封装，成功率最高）
@@ -739,6 +764,16 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         throw DownloadError.exportFailed(detail)
     }
 
+    /// 文件前 32 字节的十六进制（转码预检失败时写进任务备注，截图即可诊断容器）。
+    /// 正常 MPEG-TS 开头是 47 .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. 47。
+    private static func fileHeaderHex(_ url: URL) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return "无法读取" }
+        defer { try? handle.close() }
+        let data = handle.readData(ofLength: 32)
+        if data.isEmpty { return "空文件" }
+        return data.map { String(format: "%02X", $0) }.joined(separator: " ")
+    }
+
     /// AES-128-CBC 解密一个分片（HLS 的 EXT-X-KEY；PKCS7 填充）。
     /// CryptoKit 没有 AES-CBC，用 CommonCrypto 的 CCCrypt。
     static func aes128CBCDecrypt(data: Data, key: Data, iv: Data) -> Data? {
@@ -774,13 +809,15 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     // MARK: - 已下载文件
 
     /// 磁盘 Downloads 目录下的文件（按修改时间倒序）。
+    /// 只列目录本身的文件：tmp/ 子目录（HLS 合并临时文件）等目录不算已下载文件。
     func downloadedFiles() -> [DownloadedFile] {
         let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(at: downloadsDirectory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) else {
+        guard let urls = try? fm.contentsOfDirectory(at: downloadsDirectory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey]) else {
             return []
         }
         return urls.compactMap { url in
-            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])
+            if values?.isDirectory == true { return nil }
             return DownloadedFile(
                 url: url,
                 name: url.lastPathComponent,

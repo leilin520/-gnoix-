@@ -11,6 +11,11 @@
 //  容器重建（切标签时 .id 变化）会重复调 makeUIView：已挂的手势不再重复挂，
 //  目标已释放的旧手势先清掉（Coordinator 随容器释放，delegate 是弱引用）。
 //
+//  v1.2.2：再挂一个左缘右滑手势（UIScreenEdgePanGestureRecognizer，只认左缘起手）：
+//  向右滑过明显距离且以水平为主才触发——回上一页；已在第一页（无后退历史）
+//  再右滑回主页。WKWebView 自带的前进/后退手势已在 BrowserTab 里关掉，不打架。
+//  清理/防重复与长按手势同一套路；有 Sheet/菜单打开时不触发。
+//
 
 import SwiftUI
 import WebKit
@@ -26,16 +31,17 @@ struct WebViewContainer: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         // 清掉目标已释放的旧手势（容器重建时旧 Coordinator 已释放），避免空手势堆积。
-        for recognizer in webView.gestureRecognizers ?? [] where recognizer is UILongPressGestureRecognizer {
+        for recognizer in webView.gestureRecognizers ?? []
+        where recognizer is UILongPressGestureRecognizer || recognizer is UIScreenEdgePanGestureRecognizer {
             if !(recognizer.delegate is Coordinator) {
                 webView.removeGestureRecognizer(recognizer)
             }
         }
         // 同一个 WebView 已有生效的长按手势就不再重复挂。
-        let alreadyInstalled = webView.gestureRecognizers?.contains {
+        let longPressInstalled = webView.gestureRecognizers?.contains {
             $0 is UILongPressGestureRecognizer && $0.delegate is Coordinator
         } ?? false
-        if !alreadyInstalled {
+        if !longPressInstalled {
             let longPress = UILongPressGestureRecognizer(
                 target: context.coordinator,
                 action: #selector(Coordinator.handleLongPress(_:))
@@ -45,6 +51,19 @@ struct WebViewContainer: UIViewRepresentable {
             longPress.cancelsTouchesInView = false
             longPress.delegate = context.coordinator
             webView.addGestureRecognizer(longPress)
+        }
+        // 左缘右滑：回上一页 / 已在第一页再右滑回主页。同样防重复挂。
+        let edgePanInstalled = webView.gestureRecognizers?.contains {
+            $0 is UIScreenEdgePanGestureRecognizer && $0.delegate is Coordinator
+        } ?? false
+        if !edgePanInstalled {
+            let edgePan = UIScreenEdgePanGestureRecognizer(
+                target: context.coordinator,
+                action: #selector(Coordinator.handleEdgePan(_:))
+            )
+            edgePan.edges = .left
+            edgePan.delegate = context.coordinator
+            webView.addGestureRecognizer(edgePan)
         }
         return webView
     }
@@ -59,6 +78,8 @@ struct WebViewContainer: UIViewRepresentable {
         private weak var tab: BrowserTab?
         /// 最近一次长按的位置（iPad 弹窗锚点用）。
         private var lastPoint: CGPoint = .zero
+        /// 本次左缘右滑是否已触发过（一次手势只触发一次回退）。
+        private var edgePanTriggered = false
 
         init(tab: BrowserTab) {
             self.tab = tab
@@ -97,6 +118,44 @@ struct WebViewContainer: UIViewRepresentable {
                 self.presentMenu(for: video, title: title.isEmpty ? nil : title, in: tab)
             }
         }
+
+        // MARK: - 左缘右滑回退（v1.2.2）
+
+        /// 左缘右滑：滑过明显距离且以水平向右为主才触发（不误触滚动/点按），
+        /// 一次手势只触发一次。回上一页；已在第一页再右滑回主页。
+        @objc func handleEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+            guard let tab, let view = recognizer.view else { return }
+            switch recognizer.state {
+            case .began:
+                edgePanTriggered = false
+            case .changed:
+                guard !edgePanTriggered else { return }
+                let translation = recognizer.translation(in: view)
+                guard translation.x > 70, translation.x > abs(translation.y) * 1.5 else { return }
+                edgePanTriggered = true
+                edgeSwipeBack(in: tab)
+            default:
+                edgePanTriggered = false
+            }
+        }
+
+        private func edgeSwipeBack(in tab: BrowserTab) {
+            // 有 Sheet/菜单打开时不触发，避免和弹窗打架
+            // （弹窗盖住页面时触摸本就到不了 WebView，这里是双保险）。
+            if let window = tab.webView.window,
+               let root = window.rootViewController,
+               root.presentedViewController != nil {
+                return
+            }
+            if tab.webView.canGoBack {
+                tab.goBack()
+            } else {
+                // 已在第一页：回主页（页面保留在后台，与底部主页按钮一致）。
+                tab.goHome()
+            }
+        }
+
+        // MARK: - 长按下载
 
         /// 长按位置找视频：从触点元素往上找 <video>/<source>/视频链接；
         /// 找不到就退到“页面里唯一一个 <video> 或正在播的那个”（播放器常有遮罩层挡住触点）。

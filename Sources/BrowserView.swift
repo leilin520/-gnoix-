@@ -2,13 +2,15 @@
 //  BrowserView.swift
 //  VideoSnifferBrowser
 //
-//  模块根视图（v1.2.1）：
+//  模块根视图（v1.2.2）：
 //    - 首页：Via 风格极简——居中字标“嗅探浏览器” + 圆角全圆搜索栏
 //      （搜索引擎徽标 + 粘贴前往）+ 4 列常用网址瓷贴 + 书签/历史/文件快捷入口，
 //      默认纯系统底色；自定义背景图只盖一层很淡的罩子。
-//    - 浏览页：顶部导航条（返回 / 标签切换 / 标题胶囊 / 首页 / 标签数）+ WKWebView
-//      （长按视频可下载），嗅到视频时出现“发现 N 个视频”入口。
-//    - 底部工具栏（首页与浏览页共用）：标签数 / 菜单 / 刷新 / 设置（细图标 + 细分隔线）。
+//    - 浏览页：顶部导航条只留 返回 / 网址胶囊 / 刷新（v1.2.2 按用户标注调整，
+//      原来的标签切换格子、首页、标签数从顶栏去掉）+ WKWebView（长按视频可下载，
+//      左缘右滑回上一页、已在第一页再右滑回主页），嗅到视频时出现“发现 N 个视频”入口。
+//    - 底部工具栏（首页与浏览页共用）：标签数 / 主页 / 菜单 / 设置（细图标 + 细分隔线）。
+//      主页占原菜单位、菜单占原刷新位，刷新移到顶栏右侧。
 //    - 标签切换器、菜单、书签、历史、文件、嗅探列表、设置均以 Sheet 打开。
 //    - 文件页的下载任务失败时显示真实原因并可重试；点已下载文件就地播放，
 //      删文件要确认。
@@ -17,7 +19,6 @@
 //  - 搜索引擎徽标是文字徽章（字母/汉字 + 品牌色），不是官方 Logo 图（插件不带图片资源）。
 //  - 搜索栏右侧的取景框图标是“粘贴并前往”（读剪贴板里的网址/关键词直接打开），
 //    不是相机扫码：插件契约没有相机能力，不可加相机。
-//  - 底部刷新按钮在首页时不可用（首页没有页面可刷新）。
 //
 
 import SwiftUI
@@ -122,7 +123,7 @@ struct TabContentView: View {
                 if tab.isShowingHome {
                     HomePageView(viewModel: viewModel, tab: tab, openSheet: openSheet)
                 } else {
-                    BrowsingPageView(viewModel: viewModel, tab: tab, sniffer: tab.sniffer, openSheet: openSheet)
+                    BrowsingPageView(tab: tab, sniffer: tab.sniffer, openSheet: openSheet)
                 }
                 BottomToolbarView(viewModel: viewModel, tab: tab, openSheet: openSheet)
             }
@@ -416,7 +417,6 @@ struct AddCustomLinkView: View {
 // MARK: - 浏览页
 
 struct BrowsingPageView: View {
-    @ObservedObject var viewModel: BrowserViewModel
     @ObservedObject var tab: BrowserTab
     @ObservedObject var sniffer: SnifferStore
     let openSheet: (BrowserSheet) -> Void
@@ -440,7 +440,7 @@ struct BrowsingPageView: View {
         }
     }
 
-    // MARK: 顶部导航条（多页面时）
+    // MARK: 顶部导航条（v1.2.2：只留 返回 / 网址胶囊 / 刷新；标签切换在底部标签数里）
 
     private var navBar: some View {
         HStack(spacing: 12) {
@@ -449,11 +449,7 @@ struct BrowsingPageView: View {
                     .font(.title3)
             }
             .disabled(!tab.canGoBack)
-
-            Button(action: { openSheet(.tabs) }) {
-                Image(systemName: "square.grid.2x2")
-                    .font(.title3)
-            }
+            .accessibilityLabel("返回")
 
             if isEditingAddress {
                 TextField("输入网址或关键词", text: $addressInput)
@@ -479,14 +475,13 @@ struct BrowsingPageView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.4), lineWidth: 1))
                 }
-            }
 
-            Button(action: { tab.goHome() }) {
-                Image(systemName: "house")
-                    .font(.title3)
+                Button(action: { tab.reload() }) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.title3)
+                }
+                .accessibilityLabel("刷新")
             }
-
-            TabCountButton(count: viewModel.tabs.count) { openSheet(.tabs) }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -526,30 +521,34 @@ struct BottomToolbarView: View {
     let openSheet: (BrowserSheet) -> Void
 
     // Via 风格底部栏：轻、细图标、无重填充；顶部一条细分隔线，底色就是系统底色。
+    // v1.2.2 顺序：标签数 / 主页 / 菜单 / 设置（主页占原菜单位、菜单占原刷新位，
+    // 刷新移到浏览页顶栏右侧）。首页与浏览页共用同一排布；首页点主页无副作用。
     var body: some View {
         VStack(spacing: 0) {
             Divider()
             HStack {
                 TabCountButton(count: viewModel.tabs.count) { openSheet(.tabs) }
                 Spacer()
+                Button(action: { tab.goHome() }) {
+                    Image(systemName: "house")
+                        .font(.title3)
+                        .foregroundColor(.primary)
+                }
+                .accessibilityLabel("主页")
+                Spacer()
                 Button(action: { openSheet(.menu) }) {
                     Image(systemName: "list.bullet")
                         .font(.title3)
                         .foregroundColor(.primary)
                 }
-                Spacer()
-                Button(action: { tab.reload() }) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.title3)
-                        .foregroundColor(.primary)
-                }
-                .disabled(tab.isShowingHome)
+                .accessibilityLabel("菜单")
                 Spacer()
                 Button(action: { openSheet(.settings) }) {
                     Image(systemName: "person")
                         .font(.title3)
                         .foregroundColor(.primary)
                 }
+                .accessibilityLabel("设置")
             }
             .padding(.horizontal, 28)
             .padding(.vertical, 10)
