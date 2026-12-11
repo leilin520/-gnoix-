@@ -133,7 +133,7 @@ struct SettingsView: View {
                     .onChange(of: blockRedirects) { newValue in
                         applyBlockRedirects(newValue)
                     }
-                Text("页面加载完成后，非点按触发的跨站自动跳转会被拦下。个别登录/支付流程可能受影响，遇到时关掉即可。")
+                Text("网页自己发起的自动跳转（JS/meta 跳到别的站、或加载很久后同站乱跳）会被拦下并提示；点链接、表单、地址栏跳转不受影响。个别登录/支付流程可能受影响，遇到时关掉即可。")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Toggle("自定义播放器", isOn: $customPlayer)

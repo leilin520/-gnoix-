@@ -93,11 +93,33 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     private var customPlayerEnabled = false
     /// 自动跳转拦截（默认关）。
     private var blockRedirectsEnabled = false
-    /// 最近一次点链接的时间（自动跳转拦截的启发判断用）。
-    private var lastLinkActivationAt: Date?
-    /// 当前页是否已加载完成（加载中的跳转链不拦，只拦加载完后的自动跳转）。
-    private var pageDidFinishLoading = false
-    /// 自动跳转拦截提示节流（避免广告脚本反复跳转时 alert 刷屏）。
+    // MARK: 自动跳转拦截状态（v1.4.1 重写启发式，见 decidePolicyFor 注释）
+    /// 最近一次提交的主框架页面 host（nil = 本标签还没提交过任何页面）。
+    private var committedHost: String?
+    /// 当前页面提交时间（同站跳转宽限判断用）。
+    private var committedAt: Date?
+    /// 是否有主框架导航正在 provisional 阶段（已开始、未提交）。
+    /// 用户/应用发起的导航在提交前的服务端跳转链靠它放行；
+    /// 页面提交之后 JS/meta 发起的跳转不在 provisional 里，要单独判断。
+    private var provisionalInFlight = false
+    /// 当前 provisional 导航是否由用户/应用发起（点链接、表单、地址栏、
+    /// 书签、点按触发等），其跳转链放行；非发起的 provisional 不存在
+    /// （被拦的导航根本不会进入 provisional）。
+    private var provisionalWasInitiated = false
+    /// 应用发起的加载（地址栏/书签/历史/常用网址/翻译，load() 设置）：
+    /// 这类导航 navigationType 也是 .other，必须显式标记，否则会被误拦。
+    /// 提交后清除；超时（30 秒没提交）视为失效。
+    private var pendingAppNavigationAt: Date?
+    /// 用户点按放行额度：点按页面后 1.2 秒内的第一次主框架导航视为
+    /// 点按触发（按钮 JS 跳转等）；用掉即清，点链接/表单/应用加载也清，
+    /// 避免“点链接进新页、新页立刻 JS 跳广告站”被额度放行（v1.4.0 的洞）。
+    private var touchAllowanceAt: Date?
+    /// 表单提交后的一次跨站跳转宽限（支付/登录网关 JS 跳转），15 秒内有效、用掉即清。
+    private var formRedirectGraceUntil: Date?
+    /// 本标签累计拦截次数（提示里带上，让用户确认拦截真的在工作）。
+    private var blockedRedirectCount = 0
+    /// 自动跳转拦截提示节流（避免广告脚本反复跳转时 alert 刷屏；
+    /// 第一次必提示，之后 5 秒内不重复弹，计数照常累加）。
     private var lastRedirectNoticeAt: Date?
 
     /// 桌面模式 UA（macOS Safari）。只改 UA 字符串，触摸/视口仍是手机的，
@@ -240,7 +262,20 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
             pendingHomeBoundaryCapture = true
         }
         isShowingHome = false
+        // 标记应用发起的加载：地址栏/书签/历史/常用网址等走 load() 的导航
+        // navigationType 是 .other，自动跳转拦截要靠这个标记放行，
+        // 否则从已加载页面点书签跳到别的站会被误拦。
+        pendingAppNavigationAt = Date()
+        touchAllowanceAt = nil
         webView.load(URLRequest(url: url))
+    }
+
+    /// 用户点按了页面（WebViewContainer 的点按观察手势回调，不吞触摸）。
+    /// 给自动跳转拦截一个一次性放行额度：点按后 1.2 秒内的第一次主框架
+    /// 导航视为点按触发（按钮 JS 跳转）；额度被任何用户/应用发起的导航
+    /// 用掉后即失效，新页面随后自动跳转不再被额度放行。
+    func noteUserTouch() {
+        touchAllowanceAt = Date()
     }
 
     func goBack() { webView.goBack() }
@@ -326,55 +361,165 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
     // MARK: - WKNavigationDelegate
 
-    /// 自动跳转拦截（v1.4.0，默认关）：开关打开时，页面加载完成之后
-    /// 非用户点按触发的跨站主框架跳转（JS/meta 自动跳转、广告劫持）拦下。
-    /// 启发式、刻意保守：点链接、表单提交、前进/后退/刷新、同站跳转、
-    /// 加载中的跳转链、同文档跳转一律放行；点链接后 2 秒内的跳转也放行
-    /// （很多站是点链接后 JS 再跳）。代价：个别登录/支付流程的跨站
-    /// JS 跳转会被拦，用户可在菜单里关掉此开关。
+    /// 自动跳转拦截（v1.4.1 重写，默认关）：开关打开时，页面自己发起的
+    /// （JS location / meta refresh）主框架跳转被拦下并提示。
+    ///
+    /// v1.4.0 没生效的原因（两个洞 + 一个误伤）：
+    ///  1. 只拦“加载完成之后”的跳转——自动跳转大多在加载中（didFinish 之前）
+    ///     就触发，全部放行；
+    ///  2. “点链接后 2 秒内放行”——点链接进视频页、新页立刻 JS 跳广告站，
+    ///     正好落在 2 秒窗口里被放行；
+    ///  3. 应用发起的加载（书签/地址栏）navigationType 也是 .other，
+    ///     从已加载页面跳别的站反而可能被误拦。
+    ///
+    /// 新启发式（按顺序判断）：
+    ///  - 子框架导航永不拦（iframe 合法跨站加载，广告 iframe 归广告拦截管）；
+    ///  - 点链接/表单/前进后退/刷新永远放行（用户或应用明确发起）；
+    ///    点链接与表单同时用掉点按额度，表单另给一次 15 秒跨站宽限
+    ///    （支付/登录网关的 JS 跳转）；
+    ///  - 应用发起的加载（load() 标记）及其提交前的服务端跳转链放行；
+    ///  - 用户/应用发起的导航在提交前的跳转链（provisional 阶段的 .other，
+    ///    如短链接 302、www 跳转）放行——JS 在提交前跑不起来，
+    ///    提交前能发生的只有服务端链；
+    ///  - 页面已提交之后，.other 跳转逐项判断：
+    ///    跨站：只有点按额度（点按后 1.2 秒内第一次导航）或表单宽限能放行，
+    ///    其余一律拦（加载中触发的也拦，不等 didFinish）；
+    ///    同站：提交后 10 秒内放行（登录后 JS 跳转等），或点按额度/表单宽限
+    ///    放行；超过 10 秒、无点按的同站自动跳转拦下
+    ///    （会话超时跳登录页这类会被拦，提示里说明可关开关）。
+    /// 取舍：点按劫持（点播放键被遮罩层带去广告站）与正常按钮跳转无法区分，
+    /// 点按额度会放行第一次；非 http/https 协议跳转不拦（深链等）。
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        if navigationAction.navigationType == .linkActivated {
-            lastLinkActivationAt = Date()
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        // 子框架不拦，也不消耗任何放行额度。
+        guard isMainFrame else {
             decisionHandler(.allow)
             return
         }
+        switch navigationAction.navigationType {
+        case .linkActivated, .formSubmitted, .formResubmitted, .backForward, .reload:
+            // 用户/应用明确发起：放行，并用掉点按额度
+            // （新页面随后的自动跳转不能再借这次点按放行）。
+            touchAllowanceAt = nil
+            if navigationAction.navigationType == .formSubmitted
+                || navigationAction.navigationType == .formResubmitted {
+                formRedirectGraceUntil = Date().addingTimeInterval(15)
+            }
+            provisionalWasInitiated = true
+            decisionHandler(.allow)
+            return
+        case .other:
+            break
+        @unknown default:
+            decisionHandler(.allow)
+            return
+        }
+
+        // 以下只剩 .other（JS/meta 跳转，或应用 load() 发起的加载）。
         guard blockRedirectsEnabled,
-              navigationAction.navigationType == .other,
-              navigationAction.targetFrame?.isMainFrame ?? true,
-              pageDidFinishLoading,
               let target = navigationAction.request.url,
-              let current = webView.url,
-              let targetHost = target.host,
-              let currentHost = current.host,
-              targetHost != currentHost,
-              target.scheme == "http" || target.scheme == "https"
+              target.scheme == "http" || target.scheme == "https",
+              let targetHost = target.host
         else {
+            // 开关关着/非 http(s)：放行。应用加载标记照常在提交时清除。
+            provisionalWasInitiated = true
             decisionHandler(.allow)
             return
         }
-        if let lastTap = lastLinkActivationAt,
-           Date().timeIntervalSince(lastTap) < 2 {
+
+        let now = Date()
+
+        // 应用发起的加载（地址栏/书签/历史等）及其跳转链：放行。
+        if let pendingAt = pendingAppNavigationAt,
+           now.timeIntervalSince(pendingAt) < 30 {
+            provisionalWasInitiated = true
             decisionHandler(.allow)
             return
         }
+        pendingAppNavigationAt = nil
+
+        // 用户/应用发起的导航提交前的服务端跳转链：放行
+        // （JS 在提交前跑不起来，这阶段的 .other 只能是服务端链）。
+        if provisionalInFlight, provisionalWasInitiated {
+            decisionHandler(.allow)
+            return
+        }
+
+        // 本标签还没提交过任何页面（首个页面还在路上）：放行。
+        guard let committedHost else {
+            provisionalWasInitiated = true
+            decisionHandler(.allow)
+            return
+        }
+
+        // 同文档跳转（只改 #fragment，SPA 锚点/路由）：放行，不算自动跳转。
+        if let current = webView.url,
+           target.scheme == current.scheme,
+           targetHost == current.host,
+           target.path == current.path,
+           target.query == current.query {
+            decisionHandler(.allow)
+            return
+        }
+
+        // 点按额度：点按后 1.2 秒内的第一次主框架导航视为点按触发。
+        let hasTouchAllowance = touchAllowanceAt.map {
+            now.timeIntervalSince($0) < 1.2
+        } ?? false
+        // 表单宽限：表单提交后 15 秒内的一次跨站跳转（网关流程）。
+        let hasFormGrace = formRedirectGraceUntil.map { now < $0 } ?? false
+
+        if targetHost != committedHost {
+            // 跨站：只有点按额度或表单宽限能放行，其余拦
+            // （含加载中触发的，不再等 didFinish）。
+            if hasTouchAllowance || hasFormGrace {
+                touchAllowanceAt = nil
+                formRedirectGraceUntil = nil
+                provisionalWasInitiated = true
+                decisionHandler(.allow)
+                return
+            }
+            blockRedirect(targetHost: targetHost, fromHost: committedHost)
+            decisionHandler(.cancel)
+            return
+        }
+
+        // 同站：提交后 10 秒内放行（登录后跳转等），点按/表单也放行；
+        // 更久之后无点按的同站自动跳转拦下。
+        let withinCommitGrace = committedAt.map {
+            now.timeIntervalSince($0) < 10
+        } ?? false
+        if withinCommitGrace || hasTouchAllowance || hasFormGrace {
+            if hasTouchAllowance { touchAllowanceAt = nil }
+            if hasFormGrace { formRedirectGraceUntil = nil }
+            provisionalWasInitiated = true
+            decisionHandler(.allow)
+            return
+        }
+        blockRedirect(targetHost: targetHost, fromHost: committedHost)
         decisionHandler(.cancel)
-        logger.log("已拦截自动跳转：\(currentHost) -> \(targetHost)",
+    }
+
+    /// 拦下一次自动跳转：计数 + 日志 + 提示（第一次必提示，
+    /// 之后 5 秒内不重复弹，计数照常累加并在下次提示里带上）。
+    private func blockRedirect(targetHost: String, fromHost: String) {
+        blockedRedirectCount += 1
+        logger.log("已拦截自动跳转：\(fromHost) -> \(targetHost)（累计 \(blockedRedirectCount) 次）",
                    level: .warn, tag: "VideoSnifferBrowser")
-        // 提示节流：广告脚本可能反复尝试跳转，别让 alert 刷屏。
         if lastRedirectNoticeAt == nil
-            || Date().timeIntervalSince(lastRedirectNoticeAt!) > 15 {
+            || Date().timeIntervalSince(lastRedirectNoticeAt!) > 5 {
             lastRedirectNoticeAt = Date()
-            noticeMessage = "已拦截一次网页自动跳转（\(targetHost)）。如影响正常使用，可在菜单里关闭“自动跳转拦截”。"
+            noticeMessage = "已拦截网页自动跳转到 \(targetHost)（本标签累计拦截 \(blockedRedirectCount) 次）。如影响正常使用，可在菜单的“更多工具”或设置里关闭“自动跳转拦截”。"
         }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
-        pageDidFinishLoading = false
+        provisionalInFlight = true
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -397,6 +542,14 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         isLoading = true
         isShowingHome = false
+        // 自动跳转拦截：记录已提交页面的 host 与提交时刻；
+        // 提交后 provisional 结束，页面自己发起的跳转从此单独判断；
+        // 应用发起加载的标记到此完成使命，清除。
+        provisionalInFlight = false
+        provisionalWasInitiated = false
+        pendingAppNavigationAt = nil
+        committedHost = webView.url?.host
+        committedAt = Date()
         // 本次会话的第一个页面提交：此刻 backList 里全是主页之前的旧页面，
         // 条数即回退边界（例：页面5→主页→页面1 提交时 backList=[页面5]，
         // 边界=1；退到页面1 时条数=1，不再 goBack，直接回主页）。
@@ -411,7 +564,6 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
-        pageDidFinishLoading = true
         syncNavigationState()
         recordHistoryIfNeeded()
         scanPageForVideos()
@@ -423,12 +575,17 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         isLoading = false
+        provisionalInFlight = false
+        provisionalWasInitiated = false
         syncNavigationState()
         logger.log("页面加载失败：\(error.localizedDescription)", level: .warn, tag: "VideoSnifferBrowser")
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         isLoading = false
+        provisionalInFlight = false
+        provisionalWasInitiated = false
+        pendingAppNavigationAt = nil
         syncNavigationState()
         // 忽略用户取消导航产生的噪音错误
         if (error as NSError).code == NSURLErrorCancelled { return }
@@ -706,7 +863,21 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     /// 第一个有源的，含同源 iframe 里的），优先 webkitSetPresentationMode，
     /// 其次 requestPictureInPicture。结果经 completion 回报，调用方负责提示。
     func enterPictureInPicture(completion: @escaping (PictureInPictureResult) -> Void) {
-        webView.evaluateJavaScript(Self.pictureInPictureScript) { [weak self] result, error in
+        runPictureInPictureScript(preferMarked: false, completion: completion)
+    }
+
+    /// 长按视频菜单的“画中画”（v1.4.1）：优先把长按标记的那个 <video>
+    /// （长按脚本打了 data-vsb-pip-target 标记）切到画中画；
+    /// 标记没了/不是视频元素时退回页面正在播的/第一个视频。
+    func enterPictureInPictureOnMarkedVideo(completion: @escaping (PictureInPictureResult) -> Void) {
+        runPictureInPictureScript(preferMarked: true, completion: completion)
+    }
+
+    private func runPictureInPictureScript(
+        preferMarked: Bool,
+        completion: @escaping (PictureInPictureResult) -> Void
+    ) {
+        webView.evaluateJavaScript(Self.pictureInPictureScript(preferMarked: preferMarked)) { [weak self] result, error in
             if let error {
                 self?.logger.log("画中画注入失败：\(error.localizedDescription)",
                                  level: .warn, tag: "VideoSnifferBrowser")
@@ -728,8 +899,22 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         }
     }
 
-    private static let pictureInPictureScript = """
+    /// 画中画脚本。preferMarked 时先找长按标记的视频元素
+    /// （data-vsb-pip-target，用完即摘标记），找不到再按
+    /// “正在播的 → 第一个有源的 → 第一个”退回选择。
+    private static func pictureInPictureScript(preferMarked: Bool) -> String {
+        """
     (function(){
+      var v = null;
+      \(preferMarked ? """
+      try {
+        var marked = document.querySelector('[data-vsb-pip-target]');
+        if (marked) {
+          marked.removeAttribute('data-vsb-pip-target');
+          if (marked.tagName === 'VIDEO') v = marked;
+        }
+      } catch (e) {}
+      """ : "")
       function collect(doc, out){
         try {
           var vs = doc.querySelectorAll('video');
@@ -742,19 +927,20 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
           }
         } catch (e) {}
       }
-      var videos = [];
-      collect(document, videos);
-      if (!videos.length) return 'none';
-      var v = null;
-      for (var i = 0; i < videos.length; i++) {
-        if (!videos[i].paused && videos[i].readyState > 0) { v = videos[i]; break; }
-      }
       if (!v) {
+        var videos = [];
+        collect(document, videos);
+        if (!videos.length) return 'none';
         for (var i = 0; i < videos.length; i++) {
-          if (videos[i].currentSrc || videos[i].src) { v = videos[i]; break; }
+          if (!videos[i].paused && videos[i].readyState > 0) { v = videos[i]; break; }
         }
+        if (!v) {
+          for (var i = 0; i < videos.length; i++) {
+            if (videos[i].currentSrc || videos[i].src) { v = videos[i]; break; }
+          }
+        }
+        if (!v) v = videos[0];
       }
-      if (!v) v = videos[0];
       try {
         if (v.webkitSupportsPresentationMode &&
             v.webkitSupportsPresentationMode('picture-in-picture')) {
@@ -776,6 +962,7 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
       }
     })()
     """
+    }
 
     // MARK: - 下载入口（带 Cookie）
 

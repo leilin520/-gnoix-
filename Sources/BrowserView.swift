@@ -12,7 +12,11 @@
 //      嗅到视频时出现“发现 N 个视频”入口。菜单里可把网页视频切到画中画。
 //    - 底部工具栏（首页与浏览页共用）：标签数 / 主页 / 菜单 / 设置（细图标 + 细分隔线）。
 //      主页占原菜单位、菜单占原刷新位，刷新移到顶栏右侧。
-//    - 标签切换器、菜单、书签、历史、文件、嗅探列表、设置均以 Sheet 打开。
+//      菜单（功能按钮）打开底部抽屉瓷贴网格（v1.4.1）：主网格 书签/历史/文件/设置、
+//      添加到主页/无痕/添加至收藏夹/最近标签、桌面网站开关/嗅探到的视频/更多工具/共享；
+//      工具类功能在抽屉的“更多工具”子页里（复制 URL/页内搜索/阅读/提取/看图/
+//      长截屏/翻译/画中画 + 广告拦截/自动跳转拦截/自定义播放器开关）。
+//    - 标签切换器、菜单抽屉、书签、历史、文件、嗅探列表、设置均以 Sheet 打开。
 //      书签页右上角可导出/导入备份（书签 + 历史 + 常用网址一个 JSON）。
 //    - 文件页的下载任务失败时显示真实原因并可重试；点已下载文件就地播放，
 //      删文件要确认。
@@ -40,6 +44,11 @@ enum BrowserSheet: Identifiable {
     case files
     case sniffer
     case addLink
+    // v1.4.1：抽屉“更多工具”里的阅读/提取/看图改为独立 Sheet 打开
+    // （抽屉本身是瓷贴网格，不再内嵌 NavigationStack push）。
+    case reader
+    case extract
+    case images
 
     var id: Self { self }
 }
@@ -50,6 +59,9 @@ struct BrowserView: View {
     @ObservedObject var viewModel: BrowserViewModel
 
     @State private var activeSheet: BrowserSheet?
+    /// 抽屉瓷贴要打开的下一个 Sheet：先关抽屉，onDismiss 时再呈现，
+    /// 避免 Sheet 叠 Sheet 的时序问题（v1.4.1 抽屉菜单）。
+    @State private var pendingSheet: BrowserSheet?
 
     var body: some View {
         Group {
@@ -62,7 +74,12 @@ struct BrowserView: View {
                 Color.clear
             }
         }
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: {
+            if let pending = pendingSheet {
+                pendingSheet = nil
+                activeSheet = pending
+            }
+        }) { sheet in
             sheetView(for: sheet)
         }
     }
@@ -74,7 +91,12 @@ struct BrowserView: View {
             TabSwitcherView(viewModel: viewModel)
         case .menu:
             if let tab = viewModel.selectedTab {
-                MenuSheetView(viewModel: viewModel, tab: tab, sniffer: tab.sniffer)
+                MenuDrawerView(
+                    viewModel: viewModel,
+                    tab: tab,
+                    sniffer: tab.sniffer,
+                    requestSheet: { pendingSheet = $0 }
+                )
             }
         case .settings:
             // 书签/历史/设置自身不带 NavigationStack（从菜单 push 时共用菜单的栈），
@@ -98,6 +120,24 @@ struct BrowserView: View {
             }
         case .addLink:
             AddCustomLinkView(viewModel: viewModel)
+        case .reader:
+            if let tab = viewModel.selectedTab {
+                NavigationStack {
+                    ReaderView(tab: tab)
+                }
+            }
+        case .extract:
+            if let tab = viewModel.selectedTab {
+                NavigationStack {
+                    ExtractTextView(tab: tab)
+                }
+            }
+        case .images:
+            if let tab = viewModel.selectedTab {
+                NavigationStack {
+                    ImageGalleryView(tab: tab, downloads: viewModel.downloads)
+                }
+            }
         }
     }
 }
@@ -750,151 +790,219 @@ struct TabCardView: View {
     }
 }
 
-// MARK: - 菜单
+// MARK: - 菜单抽屉（v1.4.1）
 
-struct MenuSheetView: View {
+/// 功能按钮打开的底部抽屉（按用户标注的截图）：图标+文字瓷贴网格，
+/// 无个人资料行。主网格三排；“更多工具”瓷贴打开抽屉内的工具子页
+/// （不是左右滑分页），子页有返回按钮回主网格。
+/// 瓷贴动作复用原菜单的全部功能，一样不少；要打开其它 Sheet 的瓷贴
+/// 经 requestSheet 先关抽屉再呈现（见 BrowserView.pendingSheet）。
+/// 开关瓷贴点按只翻状态、抽屉不关，状态以高亮底+“已开/已关”显示。
+struct MenuDrawerView: View {
     @ObservedObject var viewModel: BrowserViewModel
     @ObservedObject var tab: BrowserTab
     @ObservedObject var sniffer: SnifferStore
+    /// 请求打开另一个 Sheet（书签/历史/文件/设置/标签/嗅探/阅读/提取/看图）。
+    let requestSheet: (BrowserSheet) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    /// 菜单内一次性提示（画中画失败、复制成功、添加结果、长截屏结果等）。
+    /// 是否在“更多工具”子页（false = 主网格）。
+    @State private var showTools = false
+    /// 抽屉内一次性提示（画中画失败、复制成功、添加结果、长截屏结果等）。
     @State private var menuMessage: String?
     /// 分享网页 / 长截屏保存后待分享的文件。
     @State private var shareItems: ShareItems?
     /// 长截屏进行中（防重复点）。
     @State private var isCapturing = false
 
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+
     var body: some View {
-        NavigationStack {
-            List {
-                Section("常用") {
-                    Button(action: {
-                        _ = viewModel.bookmarkCurrentPage()
-                        dismiss()
-                    }) {
-                        Label(
-                            isBookmarked ? "已收藏当前页面" : "收藏当前页面",
-                            systemImage: isBookmarked ? "bookmark.fill" : "bookmark"
-                        )
-                    }
-                    .disabled(!canUsePage)
-                    Button(action: addToHome) {
-                        Label("添加到主页", systemImage: "house")
-                    }
-                    .disabled(!canUsePage)
-                    Button(action: copyURL) {
-                        Label("复制 URL", systemImage: "doc.on.doc")
-                    }
-                    .disabled(!canUsePage)
-                    Button(action: sharePage) {
-                        Label("分享网页", systemImage: "square.and.arrow.up")
-                    }
-                    .disabled(!canUsePage)
-                }
-                Section("工具") {
-                    Button(action: {
-                        tab.isFindBarVisible = true
-                        dismiss()
-                    }) {
-                        Label("页内搜索", systemImage: "magnifyingglass")
-                    }
-                    .disabled(!canUsePage)
-                    NavigationLink(destination: ReaderView(tab: tab)) {
-                        Label("阅读模式", systemImage: "doc.text")
-                    }
-                    .disabled(!canUsePage)
-                    NavigationLink(destination: ExtractTextView(tab: tab)) {
-                        Label("提取正文", systemImage: "text.alignleft")
-                    }
-                    .disabled(!canUsePage)
-                    NavigationLink(
-                        destination: ImageGalleryView(tab: tab, downloads: viewModel.downloads)
-                    ) {
-                        Label("看图模式", systemImage: "photo.on.rectangle.angled")
-                    }
-                    .disabled(!canUsePage)
-                    Button(action: captureLongScreenshot) {
-                        if isCapturing {
-                            Label("正在长截屏…", systemImage: "camera.viewfinder")
-                        } else {
-                            Label("长截屏", systemImage: "camera.viewfinder")
-                        }
-                    }
-                    .disabled(!canUsePage || isCapturing)
-                    Button(action: translatePage) {
-                        Label("网页翻译", systemImage: "character.book.closed")
-                    }
-                    .disabled(!canUsePage)
-                    Button(action: enterPictureInPicture) {
-                        Label("画中画播放", systemImage: "pip.enter")
-                    }
-                    .disabled(!canUsePage)
-                    NavigationLink(destination: SnifferPanelView(tab: tab, sniffer: sniffer)) {
-                        Label("嗅探到的视频（\(sniffer.videos.count)）", systemImage: "video.badge.plus")
-                    }
-                }
-                Section("开关") {
-                    Toggle(isOn: Binding(
-                        get: { viewModel.desktopMode },
-                        set: { viewModel.setDesktopMode($0) }
-                    )) {
-                        Label("桌面模式（电脑版 UA）", systemImage: "desktopcomputer")
-                    }
-                    Toggle(isOn: Binding(
-                        get: { viewModel.adBlockEnabled },
-                        set: { viewModel.setAdBlockEnabled($0) }
-                    )) {
-                        Label("广告拦截", systemImage: "shield.lefthalf.filled")
-                    }
-                    Toggle(isOn: Binding(
-                        get: { viewModel.blockRedirects },
-                        set: { viewModel.setBlockRedirects($0) }
-                    )) {
-                        Label("自动跳转拦截", systemImage: "arrow.uturn.forward")
-                    }
-                    Toggle(isOn: Binding(
-                        get: { viewModel.customPlayerEnabled },
-                        set: { viewModel.setCustomPlayerEnabled($0) }
-                    )) {
-                        Label("自定义播放器", systemImage: "play.rectangle")
-                    }
-                }
-                Section("入口") {
-                    NavigationLink(destination: BookmarksView(viewModel: viewModel, bookmarks: viewModel.bookmarks)) {
-                        Label("书签", systemImage: "bookmark")
-                    }
-                    NavigationLink(destination: HistoryView(viewModel: viewModel, history: viewModel.history)) {
-                        Label("历史", systemImage: "clock")
-                    }
-                    NavigationLink(destination: FilesView(downloads: viewModel.downloads)) {
-                        Label("文件", systemImage: "folder")
-                    }
-                    Button(action: {
-                        _ = viewModel.newIncognitoTab()
-                        dismiss()
-                    }) {
-                        Label("无痕标签页", systemImage: "eye.slash")
-                    }
-                    NavigationLink(destination: SettingsView(context: viewModel.context, viewModel: viewModel)) {
-                        Label("设置", systemImage: "gear")
-                    }
-                }
+        VStack(spacing: 0) {
+            if showTools {
+                toolsHeader
             }
-            .navigationTitle("菜单")
-            .navigationBarTitleDisplayMode(.inline)
-            .sheet(item: $shareItems) { item in
-                ShareSheet(items: item.items)
-            }
-            .alert("提示", isPresented: Binding(
-                get: { menuMessage != nil },
-                set: { if !$0 { menuMessage = nil } }
-            )) {
-                Button("好", role: .cancel) {}
-            } message: {
-                Text(menuMessage ?? "")
+            ScrollView(showsIndicators: false) {
+                LazyVGrid(columns: columns, spacing: 14) {
+                    if showTools {
+                        toolsTiles
+                    } else {
+                        mainTiles
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, showTools ? 8 : 22)
+                .padding(.bottom, 18)
             }
         }
+        .presentationDetents([.height(372), .large])
+        .presentationDragIndicator(.visible)
+        .sheet(item: $shareItems) { item in
+            ShareSheet(items: item.items)
+        }
+        .alert("提示", isPresented: Binding(
+            get: { menuMessage != nil },
+            set: { if !$0 { menuMessage = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(menuMessage ?? "")
+        }
+    }
+
+    /// 工具子页顶栏：返回主网格 + 标题。
+    private var toolsHeader: some View {
+        HStack(spacing: 8) {
+            Button(action: {
+                withAnimation(.easeInOut(duration: 0.2)) { showTools = false }
+            }) {
+                HStack(spacing: 2) {
+                    Image(systemName: "chevron.left")
+                    Text("返回")
+                }
+                .font(.subheadline)
+            }
+            .accessibilityLabel("返回主菜单")
+            Spacer()
+            Text("更多工具")
+                .font(.subheadline.bold())
+            Spacer()
+            // 右侧占位与左侧等宽，让标题居中。
+            HStack(spacing: 2) {
+                Image(systemName: "chevron.left")
+                Text("返回")
+            }
+            .font(.subheadline)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 18)
+        .padding(.bottom, 4)
+    }
+
+    // MARK: 主网格（三排，与用户标注截图对应）
+
+    @ViewBuilder
+    private var mainTiles: some View {
+        // 第一排（强调色图标）：书签 / 历史记录 / 文件 / 设置
+        DrawerTile(title: "书签", systemImage: "bookmark.fill", accent: true) {
+            openSheet(.bookmarks)
+        }
+        DrawerTile(title: "历史记录", systemImage: "clock.arrow.circlepath", accent: true) {
+            openSheet(.history)
+        }
+        DrawerTile(title: "文件", systemImage: "folder.fill", accent: true) {
+            openSheet(.files)
+        }
+        DrawerTile(title: "设置", systemImage: "gearshape.fill", accent: true) {
+            openSheet(.settings)
+        }
+        // 第二排：添加到主页 / 新建无痕标签页 / 添加至收藏夹 / 最近使用的标签页
+        DrawerTile(title: "添加到主页", systemImage: "house", disabled: !canUsePage) {
+            addToHome()
+        }
+        DrawerTile(title: "新建无痕标签页", systemImage: "eye.slash") {
+            _ = viewModel.newIncognitoTab()
+            dismiss()
+        }
+        DrawerTile(
+            title: isBookmarked ? "已收藏" : "添加至收藏夹",
+            systemImage: isBookmarked ? "star.fill" : "star",
+            disabled: !canUsePage
+        ) {
+            _ = viewModel.bookmarkCurrentPage()
+            dismiss()
+        }
+        DrawerTile(title: "最近使用的标签页", systemImage: "square.on.square") {
+            openSheet(.tabs)
+        }
+        // 第三排：查看桌面网站（开关）/ 嗅探到的视频 / 更多工具 / 共享
+        DrawerTile(
+            title: "查看桌面网站",
+            systemImage: "desktopcomputer",
+            isOn: viewModel.desktopMode
+        ) {
+            viewModel.setDesktopMode(!viewModel.desktopMode)
+        }
+        DrawerTile(
+            title: "嗅探到的视频",
+            systemImage: "video.badge.plus",
+            badge: sniffer.videos.isEmpty ? nil : sniffer.videos.count
+        ) {
+            openSheet(.sniffer)
+        }
+        DrawerTile(title: "更多工具", systemImage: "ellipsis.circle") {
+            withAnimation(.easeInOut(duration: 0.2)) { showTools = true }
+        }
+        DrawerTile(title: "共享", systemImage: "square.and.arrow.up", disabled: !canUsePage) {
+            sharePage()
+        }
+    }
+
+    // MARK: 更多工具子页
+
+    @ViewBuilder
+    private var toolsTiles: some View {
+        DrawerTile(title: "复制 URL", systemImage: "doc.on.doc", disabled: !canUsePage) {
+            copyURL()
+        }
+        DrawerTile(title: "页内搜索", systemImage: "magnifyingglass", disabled: !canUsePage) {
+            tab.isFindBarVisible = true
+            dismiss()
+        }
+        DrawerTile(title: "阅读模式", systemImage: "doc.text", disabled: !canUsePage) {
+            openSheet(.reader)
+        }
+        DrawerTile(title: "提取正文", systemImage: "text.alignleft", disabled: !canUsePage) {
+            openSheet(.extract)
+        }
+        DrawerTile(title: "看图模式", systemImage: "photo.on.rectangle.angled", disabled: !canUsePage) {
+            openSheet(.images)
+        }
+        DrawerTile(
+            title: isCapturing ? "正在截屏…" : "长截屏",
+            systemImage: "camera.viewfinder",
+            disabled: !canUsePage || isCapturing
+        ) {
+            captureLongScreenshot()
+        }
+        DrawerTile(title: "网页翻译", systemImage: "character.book.closed", disabled: !canUsePage) {
+            translatePage()
+        }
+        DrawerTile(title: "画中画播放", systemImage: "pip.enter", disabled: !canUsePage) {
+            enterPictureInPicture()
+        }
+        DrawerTile(
+            title: "广告拦截",
+            systemImage: "shield.lefthalf.filled",
+            isOn: viewModel.adBlockEnabled
+        ) {
+            viewModel.setAdBlockEnabled(!viewModel.adBlockEnabled)
+        }
+        DrawerTile(
+            title: "自动跳转拦截",
+            systemImage: "arrow.uturn.forward",
+            isOn: viewModel.blockRedirects
+        ) {
+            viewModel.setBlockRedirects(!viewModel.blockRedirects)
+        }
+        DrawerTile(
+            title: "自定义播放器",
+            systemImage: "play.rectangle",
+            isOn: viewModel.customPlayerEnabled
+        ) {
+            viewModel.setCustomPlayerEnabled(!viewModel.customPlayerEnabled)
+        }
+        DrawerTile(title: "返回", systemImage: "arrow.uturn.backward") {
+            withAnimation(.easeInOut(duration: 0.2)) { showTools = false }
+        }
+    }
+
+    /// 先登记要打开的 Sheet，再关抽屉（父视图 onDismiss 时呈现）。
+    private func openSheet(_ sheet: BrowserSheet) {
+        requestSheet(sheet)
+        dismiss()
     }
 
     /// 待分享内容（sheet item 需要 Identifiable）。
@@ -972,7 +1080,7 @@ struct MenuSheetView: View {
         }
     }
 
-    /// 画中画：成功就关菜单（小窗浮在应用上）；没视频/不支持则留在菜单里提示。
+    /// 画中画：成功就关抽屉（小窗浮在应用上）；没视频/不支持则留在抽屉里提示。
     private func enterPictureInPicture() {
         tab.enterPictureInPicture { result in
             switch result {
@@ -986,6 +1094,75 @@ struct MenuSheetView: View {
                 menuMessage = "画中画启动失败：\(detail)"
             }
         }
+    }
+}
+
+/// 抽屉瓷贴：图标 + 文字（开关瓷贴另带“已开/已关”小字与高亮底，
+/// 嗅探瓷贴可带数量角标）。accent = 第一排强调色图标。
+private struct DrawerTile: View {
+    let title: String
+    let systemImage: String
+    var accent: Bool = false
+    var badge: Int? = nil
+    /// 开关状态（nil = 普通瓷贴，不显示已开/已关）。
+    var isOn: Bool? = nil
+    var disabled: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 26))
+                        .frame(height: 34)
+                    if let badge {
+                        Text("\(badge)")
+                            .font(.caption2.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.red)
+                            .clipShape(Capsule())
+                            .offset(x: 14, y: -6)
+                    }
+                }
+                Text(title)
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .frame(height: 30, alignment: .top)
+                if let isOn {
+                    Text(isOn ? "已开" : "已关")
+                        .font(.caption2.bold())
+                        .foregroundColor(isOn ? .accentColor : .secondary)
+                }
+            }
+            .foregroundColor(iconColor)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(isOn == true ? Color.accentColor.opacity(0.12) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.35 : 1)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var iconColor: Color {
+        if accent || isOn == true { return .accentColor }
+        return .primary
+    }
+
+    private var accessibilityText: String {
+        if let isOn {
+            return "\(title)，\(isOn ? "已开" : "已关")"
+        }
+        return title
     }
 }
 

@@ -16,6 +16,11 @@
 //  再右滑回主页。WKWebView 自带的前进/后退手势已在 BrowserTab 里关掉，不打架。
 //  清理/防重复与长按手势同一套路；有 Sheet/菜单打开时不触发。
 //
+//  v1.4.1：长按菜单加“画中画”（长按脚本给目标 <video> 打标记，菜单点画中画
+//  就把那个视频切到小窗；blob:/MSE 拼流没有可下载地址时也弹菜单，只有画中画）。
+//  另挂一个点按观察手势（不吞触摸）：给自动跳转拦截报“用户刚点过页面”，
+//  点按触发的跳转放行、页面自己发起的自动跳转拦下。
+//
 
 import SwiftUI
 import WebKit
@@ -32,7 +37,9 @@ struct WebViewContainer: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         // 清掉目标已释放的旧手势（容器重建时旧 Coordinator 已释放），避免空手势堆积。
         for recognizer in webView.gestureRecognizers ?? []
-        where recognizer is UILongPressGestureRecognizer || recognizer is UIScreenEdgePanGestureRecognizer {
+        where recognizer is UILongPressGestureRecognizer
+            || recognizer is UIScreenEdgePanGestureRecognizer
+            || recognizer is UITapGestureRecognizer {
             if !(recognizer.delegate is Coordinator) {
                 webView.removeGestureRecognizer(recognizer)
             }
@@ -65,6 +72,21 @@ struct WebViewContainer: UIViewRepresentable {
             edgePan.delegate = context.coordinator
             webView.addGestureRecognizer(edgePan)
         }
+        // 点按观察（v1.4.1）：只记录“用户刚点过页面”，给自动跳转拦截判断
+        // 点按触发的跳转。不吞触摸、与页面手势共存，滚动不触发（点按手势
+        // 只认轻点，滑动会被判失败）。
+        let tapInstalled = webView.gestureRecognizers?.contains {
+            $0 is UITapGestureRecognizer && $0.delegate is Coordinator
+        } ?? false
+        if !tapInstalled {
+            let tap = UITapGestureRecognizer(
+                target: context.coordinator,
+                action: #selector(Coordinator.handleTap(_:))
+            )
+            tap.cancelsTouchesInView = false
+            tap.delegate = context.coordinator
+            webView.addGestureRecognizer(tap)
+        }
         return webView
     }
 
@@ -93,6 +115,13 @@ struct WebViewContainer: UIViewRepresentable {
             true
         }
 
+        /// 点按观察（v1.4.1）：记录点按时刻，供自动跳转拦截放行
+        /// 点按触发的跳转（额度一次性，见 BrowserTab.noteUserTouch）。
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended else { return }
+            tab?.noteUserTouch()
+        }
+
         @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
             guard recognizer.state == .began,
                   let tab,
@@ -103,19 +132,29 @@ struct WebViewContainer: UIViewRepresentable {
                 guard let self, let tab = self.tab else { return }
                 guard let json = result as? String, !json.isEmpty,
                       let data = json.data(using: .utf8),
-                      let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let rawURL = dict["url"] as? String,
-                      let url = URL(string: rawURL) else { return }
+                      let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { return }
+                let rawURL = dict["url"] as? String ?? ""
+                let hasVideoElement = (dict["hasVideo"] as? NSNumber)?.boolValue ?? false
                 let title = (dict["title"] as? String ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                // .ts 等分片会被过滤掉（detect 返回 nil），长按分片不弹窗。
-                guard let video = Sniffer.detectByURL(
-                    url,
-                    page: tab.currentURL,
-                    pageTitle: tab.pageTitle,
-                    videoTitle: title.isEmpty ? nil : title
-                ) else { return }
-                self.presentMenu(for: video, title: title.isEmpty ? nil : title, in: tab)
+                // 地址能识别成可下载视频才给下载/复制；.ts 等分片会被过滤掉。
+                // blob:/MSE 拼流没有可下载地址，但只要长按到了 <video> 元素，
+                // 菜单照样弹（至少能画中画，v1.4.1）。
+                let video = URL(string: rawURL).flatMap {
+                    Sniffer.detectByURL(
+                        $0,
+                        page: tab.currentURL,
+                        pageTitle: tab.pageTitle,
+                        videoTitle: title.isEmpty ? nil : title
+                    )
+                }
+                guard video != nil || hasVideoElement else { return }
+                self.presentMenu(
+                    for: video,
+                    title: title.isEmpty ? nil : title,
+                    in: tab
+                )
             }
         }
 
@@ -155,20 +194,26 @@ struct WebViewContainer: UIViewRepresentable {
 
         /// 长按位置找视频：从触点元素往上找 <video>/<source>/视频链接；
         /// 找不到就退到“页面里唯一一个 <video> 或正在播的那个”（播放器常有遮罩层挡住触点）。
-        /// 返回 JSON 字符串 {url, title}，找不到返回 ''。
+        /// 找到 <video> 元素时给它打 data-vsb-pip-target 标记（先清旧标记），
+        /// 菜单点“画中画”就把这个元素切到小窗（v1.4.1）。
+        /// 返回 JSON 字符串 {url, title, hasVideo}；url 可为空（blob:/MSE 拼流
+        /// 没有直链），只要有视频元素就返回；什么都没找到返回 ''。
         private static func longPressScript(x: CGFloat, y: CGFloat) -> String {
             """
             (function(x, y){
+              var old = document.querySelectorAll('[data-vsb-pip-target]');
+              for (var i = 0; i < old.length; i++) old[i].removeAttribute('data-vsb-pip-target');
               function pick(el){
                 while (el) {
                   if (el.tagName === 'VIDEO') {
-                    return {url: el.currentSrc || el.src || '', title: el.title || el.getAttribute('aria-label') || ''};
+                    return {url: el.currentSrc || el.src || '', title: el.title || el.getAttribute('aria-label') || '', el: el};
                   }
                   if (el.tagName === 'SOURCE' && el.src) {
-                    return {url: el.src, title: ''};
+                    var parent = el.parentElement;
+                    return {url: el.src, title: '', el: (parent && parent.tagName === 'VIDEO') ? parent : null};
                   }
                   if (el.tagName === 'A' && el.href && /\\.(mp4|m3u8|mov|m4v|flv|webm|mkv)(\\?|#|$)/i.test(el.href)) {
-                    return {url: el.href, title: (el.textContent || '').trim()};
+                    return {url: el.href, title: (el.textContent || '').trim(), el: null};
                   }
                   el = el.parentElement;
                 }
@@ -180,26 +225,33 @@ struct WebViewContainer: UIViewRepresentable {
                 var videos = document.querySelectorAll('video');
                 if (videos.length === 1) {
                   var v = videos[0];
-                  found = {url: v.currentSrc || v.src || '', title: v.title || v.getAttribute('aria-label') || ''};
+                  found = {url: v.currentSrc || v.src || '', title: v.title || v.getAttribute('aria-label') || '', el: v};
                 } else {
                   for (var i = 0; i < videos.length; i++) {
                     var v2 = videos[i];
                     if (!v2.paused && v2.currentSrc) {
-                      found = {url: v2.currentSrc, title: v2.title || v2.getAttribute('aria-label') || ''};
+                      found = {url: v2.currentSrc, title: v2.title || v2.getAttribute('aria-label') || '', el: v2};
                       break;
                     }
                   }
                 }
               }
-              if (!found || !found.url) return '';
-              try {
-                return JSON.stringify({url: new URL(found.url, location.href).href, title: found.title || document.title || ''});
-              } catch (e) { return ''; }
+              if (!found) return '';
+              var hasVideo = !!found.el;
+              if (hasVideo) {
+                try { found.el.setAttribute('data-vsb-pip-target', '1'); } catch (e) {}
+              }
+              var abs = '';
+              if (found.url) {
+                try { abs = new URL(found.url, location.href).href; } catch (e) { abs = found.url; }
+              }
+              if (!abs && !hasVideo) return '';
+              return JSON.stringify({url: abs, title: found.title || document.title || '', hasVideo: hasVideo});
             })(\(Int(x)), \(Int(y)))
             """
         }
 
-        private func presentMenu(for video: SniffedVideo, title: String?, in tab: BrowserTab) {
+        private func presentMenu(for video: SniffedVideo?, title: String?, in tab: BrowserTab) {
             guard let window = tab.webView.window,
                   var top = window.rootViewController else { return }
             while let presented = top.presentedViewController {
@@ -207,17 +259,38 @@ struct WebViewContainer: UIViewRepresentable {
             }
             let displayTitle = title ?? tab.pageTitle
             let alert = UIAlertController(
-                title: displayTitle.isEmpty ? video.url.lastPathComponent : displayTitle,
-                message: video.url.absoluteString,
+                title: displayTitle.isEmpty ? (video?.url.lastPathComponent ?? "视频") : displayTitle,
+                message: video?.url.absoluteString,
                 preferredStyle: .actionSheet
             )
-            alert.addAction(UIAlertAction(title: "下载视频", style: .default) { _ in
-                // 走同一条下载入口（取 Cookie + 共享下载器，命名规则一致）。
-                tab.download(video)
+            if let video {
+                alert.addAction(UIAlertAction(title: "下载视频", style: .default) { _ in
+                    // 走同一条下载入口（取 Cookie + 共享下载器，命名规则一致）。
+                    tab.download(video)
+                })
+            }
+            // 画中画（v1.4.1）：把长按标记的那个视频切到小窗；
+            // 标记失效时退回页面正在播的/第一个视频；失败走页面提示。
+            alert.addAction(UIAlertAction(title: "画中画", style: .default) { [weak tab] _ in
+                guard let tab else { return }
+                tab.enterPictureInPictureOnMarkedVideo { result in
+                    switch result {
+                    case .started:
+                        break
+                    case .noVideo:
+                        tab.noticeMessage = "当前页面没有找到视频。"
+                    case .unsupported:
+                        tab.noticeMessage = "这个视频不支持画中画。"
+                    case .failed(let detail):
+                        tab.noticeMessage = "画中画启动失败：\(detail)"
+                    }
+                }
             })
-            alert.addAction(UIAlertAction(title: "复制视频链接", style: .default) { _ in
-                UIPasteboard.general.string = video.url.absoluteString
-            })
+            if let video {
+                alert.addAction(UIAlertAction(title: "复制视频链接", style: .default) { _ in
+                    UIPasteboard.general.string = video.url.absoluteString
+                })
+            }
             alert.addAction(UIAlertAction(title: "取消", style: .cancel))
             if let popover = alert.popoverPresentationController {
                 popover.sourceView = tab.webView
