@@ -21,8 +21,10 @@
 //
 //  v1.4.2：再挂一个右缘左滑手势（edges = .right）：向左滑过明显距离且
 //  以水平为主才触发——前进一页（没有前进历史就不做事），与左缘右滑对称。
-//  v1.4.1 的点按观察手势已去掉：自动跳转拦截改成“拦下并在底部询问”后
-//  不再需要点按额度。
+//
+//  v1.4.3：浏览器内跳转拦截回到 v1.4.1 启发式，点按观察手势随之恢复
+//  （不吞触摸）：给自动跳转拦截报“用户刚点过页面”，点按触发的跳转
+//  放行、页面自己发起的自动跳转拦下。
 //
 
 import SwiftUI
@@ -91,6 +93,21 @@ struct WebViewContainer: UIViewRepresentable {
             edgePan.delegate = context.coordinator
             webView.addGestureRecognizer(edgePan)
         }
+        // 点按观察（v1.4.1，v1.4.3 恢复）：只记录“用户刚点过页面”，
+        // 给自动跳转拦截判断点按触发的跳转。不吞触摸、与页面手势共存，
+        // 滚动不触发（点按手势只认轻点，滑动会被判失败）。
+        let tapInstalled = webView.gestureRecognizers?.contains {
+            $0 is UITapGestureRecognizer && $0.delegate is Coordinator
+        } ?? false
+        if !tapInstalled {
+            let tap = UITapGestureRecognizer(
+                target: context.coordinator,
+                action: #selector(Coordinator.handleTap(_:))
+            )
+            tap.cancelsTouchesInView = false
+            tap.delegate = context.coordinator
+            webView.addGestureRecognizer(tap)
+        }
         return webView
     }
 
@@ -119,6 +136,13 @@ struct WebViewContainer: UIViewRepresentable {
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
             true
+        }
+
+        /// 点按观察（v1.4.1，v1.4.3 恢复）：记录点按时刻，供自动跳转
+        /// 拦截放行点按触发的跳转（额度一次性，见 BrowserTab.noteUserTouch）。
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended else { return }
+            tab?.noteUserTouch()
         }
 
         @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {

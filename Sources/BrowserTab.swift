@@ -15,6 +15,7 @@
 //
 
 import Foundation
+import UIKit
 import WebKit
 import AVFoundation
 import GnoixPluginKit
@@ -55,8 +56,10 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     @Published var customPlayerRequest: CustomPlayerRequest?
     /// 一次性提示（自定义播放器解析不了、翻译失败等），浏览页弹 alert。
     @Published var noticeMessage: String?
-    /// 自动跳转拦截待确认的跳转（v1.4.2）：浏览页底部横幅问“是否前往”，
-    /// 前往/取消/换页/回主页/切标签时清除；新拦截替换旧的（只问最近一次）。
+    /// 待确认的跳出 App 导航（v1.4.3）：网页试图跳到其他 App 时拦下，
+    /// 浏览页底部横幅问“是否前往”；前往/取消/换页/回主页/切标签时清除，
+    /// 新拦截替换旧的（只问最近一次）。浏览器内的自动跳转不走这里，
+    /// 仍是 v1.4.1 的拦下 + 提示（见 decidePolicyFor）。
     @Published private(set) var pendingRedirect: PendingRedirect?
     /// 当前页面是否已原地翻译（抽屉瓷贴据此显示“网页翻译/恢复原文”）。
     @Published private(set) var isPageTranslated: Bool = false
@@ -76,8 +79,13 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     struct PendingRedirect: Identifiable {
         let id = UUID()
         let url: URL
-        /// 横幅显示用：host + 路径（太长截断）。
+        /// 横幅显示用：跳 App 显示完整 scheme 地址（如 bilibili://…），
+        /// http(s) 显示 host + 路径（太长截断）。
         var displayText: String {
+            if let scheme = url.scheme, scheme != "http", scheme != "https" {
+                let shown = url.absoluteString
+                return shown.count > 48 ? String(shown.prefix(48)) + "…" : shown
+            }
             let host = url.host ?? url.absoluteString
             let path = url.path
             if path.isEmpty || path == "/" { return host }
@@ -119,6 +127,8 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     // MARK: 自动跳转拦截状态（v1.4.1 重写启发式，见 decidePolicyFor 注释）
     /// 最近一次提交的主框架页面 host（nil = 本标签还没提交过任何页面）。
     private var committedHost: String?
+    /// 当前页面提交时间（同站跳转宽限判断用）。
+    private var committedAt: Date?
     /// 是否有主框架导航正在 provisional 阶段（已开始、未提交）。
     /// 用户/应用发起的导航在提交前的服务端跳转链靠它放行；
     /// 页面提交之后 JS/meta 发起的跳转不在 provisional 里，要单独判断。
@@ -131,8 +141,17 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     /// 这类导航 navigationType 也是 .other，必须显式标记，否则会被误拦。
     /// 提交后清除；超时（30 秒没提交）视为失效。
     private var pendingAppNavigationAt: Date?
-    /// 本标签累计拦截次数（只记日志，确认拦截在工作）。
+    /// 用户点按放行额度：点按页面后 1.2 秒内的第一次主框架导航视为
+    /// 点按触发（按钮 JS 跳转等）；用掉即清，点链接/表单/应用加载也清，
+    /// 避免“点链接进新页、新页立刻 JS 跳广告站”被额度放行（v1.4.0 的洞）。
+    private var touchAllowanceAt: Date?
+    /// 表单提交后的一次跨站跳转宽限（支付/登录网关 JS 跳转），15 秒内有效、用掉即清。
+    private var formRedirectGraceUntil: Date?
+    /// 本标签累计拦截次数（提示里带上，让用户确认拦截真的在工作）。
     private var blockedRedirectCount = 0
+    /// 自动跳转拦截提示节流（避免广告脚本反复跳转时 alert 刷屏；
+    /// 第一次必提示，之后 5 秒内不重复弹，计数照常累加）。
+    private var lastRedirectNoticeAt: Date?
     /// 翻译代次：换页/回主页时递增，翻译结果回来时对不上就丢弃，
     /// 避免把上一页的译文写进新页面。
     private var translationGeneration = 0
@@ -283,7 +302,16 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         // navigationType 是 .other，自动跳转拦截要靠这个标记放行，
         // 否则从已加载页面点书签跳到别的站会被误拦。
         pendingAppNavigationAt = Date()
+        touchAllowanceAt = nil
         webView.load(URLRequest(url: url))
+    }
+
+    /// 用户点按了页面（WebViewContainer 的点按观察手势回调，不吞触摸）。
+    /// 给自动跳转拦截一个一次性放行额度：点按后 1.2 秒内的第一次主框架
+    /// 导航视为点按触发（按钮 JS 跳转）；额度被任何用户/应用发起的导航
+    /// 用掉后即失效，新页面随后自动跳转不再被额度放行。
+    func noteUserTouch() {
+        touchAllowanceAt = Date()
     }
 
     func goBack() { webView.goBack() }
@@ -329,12 +357,27 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         pendingRedirect = nil
     }
 
-    /// 底部横幅点“前往”：按应用发起的加载打开被拦的地址
-    /// （load() 打标记，不会被拦截再次拦下问一遍）。
+    /// 底部横幅点“前往”：跳出 App 的地址交给系统打开（哔哩哔哩/美团等）；
+    /// 手机上没装对应 App（canOpenURL 为 false）时弹提示，不静默失败。
+    /// http(s) 地址不会走到这里（浏览器内跳转不弹横幅），留作兜底按
+    /// 应用发起的加载打开（load() 打标记，不会被拦截再次拦下）。
     func confirmPendingRedirect() {
         guard let pending = pendingRedirect else { return }
         pendingRedirect = nil
-        load(pending.url)
+        let url = pending.url
+        if url.scheme == "http" || url.scheme == "https" {
+            load(url)
+            return
+        }
+        if UIApplication.shared.canOpenURL(url) {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            logger.log("用户确认跳出 App：\(url.absoluteString)",
+                       level: .info, tag: "VideoSnifferBrowser")
+        } else {
+            noticeMessage = "打不开 \(pending.displayText)：手机上可能没装这个 App。"
+            logger.log("跳出 App 失败（canOpenURL 为 false）：\(url.absoluteString)",
+                       level: .warn, tag: "VideoSnifferBrowser")
+        }
     }
 
     /// 底部横幅点“取消”：留在当前页。
@@ -399,80 +442,122 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
     // MARK: - WKNavigationDelegate
 
-    /// 自动跳转拦截（v1.4.2 按用户要求改成“拦下并在页面底部询问”，默认关）：
-    /// 开关打开时，页面自己发起的主框架跳转（JS location / meta refresh，
-    /// 跨站和同站都算）一律拦下，在页面底部横幅问“是否前往”，
-    /// 点“前往”才打开、点“取消”留在原页（见 pendingRedirect）。
-    /// 点链接跳到别的站、表单提交到别的站同样先问——视频站的点按劫持
-    /// 遮罩就是跨站的点链接跳转，不问的话用户会觉得拦截没生效；
-    /// 同站的点链接/表单不问，站内浏览保持顺畅。
-    /// 表单跨站也问的取舍：支付/登录网关多一次确认，但功能是用户主动
-    /// 打开的，“拦截一切”语义一致；注意点“前往”是重新按地址打开，
-    /// 表单的 POST 数据不会重放，个别支付流程可能因此失败，关开关即可。
+    /// 自动跳转拦截（v1.4.1 重写，默认关）：开关打开时，页面自己发起的
+    /// （JS location / meta refresh）主框架跳转被拦下并提示。
     ///
-    /// 永不拦：子框架、后退/前进/刷新、应用发起的加载（地址栏/书签/
-    /// 历史/常用网址/横幅“前往”，load() 打标记）及其提交前的服务端
-    /// 跳转链、同文档 #fragment 跳转、非 http/https 协议（深链等）。
-    /// 本标签首个页面提交前的跳转链也放行（首屏的 www/短链 302）。
+    /// v1.4.0 没生效的原因（两个洞 + 一个误伤）：
+    ///  1. 只拦“加载完成之后”的跳转——自动跳转大多在加载中（didFinish 之前）
+    ///     就触发，全部放行；
+    ///  2. “点链接后 2 秒内放行”——点链接进视频页、新页立刻 JS 跳广告站，
+    ///     正好落在 2 秒窗口里被放行；
+    ///  3. 应用发起的加载（书签/地址栏）navigationType 也是 .other，
+    ///     从已加载页面跳别的站反而可能被误拦。
+    ///
+    /// 新启发式（按顺序判断）：
+    ///  - 子框架导航永不拦（iframe 合法跨站加载，广告 iframe 归广告拦截管）；
+    ///  - 点链接/表单/前进后退/刷新永远放行（用户或应用明确发起）；
+    ///    点链接与表单同时用掉点按额度，表单另给一次 15 秒跨站宽限
+    ///    （支付/登录网关的 JS 跳转）；
+    ///  - 应用发起的加载（load() 标记）及其提交前的服务端跳转链放行；
+    ///  - 用户/应用发起的导航在提交前的跳转链（provisional 阶段的 .other，
+    ///    如短链接 302、www 跳转）放行——JS 在提交前跑不起来，
+    ///    提交前能发生的只有服务端链；
+    ///  - 页面已提交之后，.other 跳转逐项判断：
+    ///    跨站：只有点按额度（点按后 1.2 秒内第一次导航）或表单宽限能放行，
+    ///    其余一律拦（加载中触发的也拦，不等 didFinish）；
+    ///    同站：提交后 10 秒内放行（登录后 JS 跳转等），或点按额度/表单宽限
+    ///    放行；超过 10 秒、无点按的同站自动跳转拦下
+    ///    （会话超时跳登录页这类会被拦，提示里说明可关开关）。
+    /// 取舍：点按劫持（点播放键被遮罩层带去广告站）与正常按钮跳转无法区分，
+    /// 点按额度会放行第一次。
+    ///
+    /// v1.4.3：浏览器内拦截程度回到 v1.4.1（本函数即 v1.4.1 原样），
+    /// 只新增一条——跳出 App（非 http/https 等协议，如 bilibili://、
+    /// meituan://、tel:）时拦下并在页面底部横幅询问是否前往
+    /// （见 promptAppJump / pendingRedirect）。开关关着时跳 App 行为与
+    /// v1.4.1 一致：直接放行（系统/WKWebView 自行处理）。
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
-        // 子框架不拦（iframe 合法跨站加载，广告 iframe 归广告拦截管）。
+        // 子框架不拦，也不消耗任何放行额度。
         guard isMainFrame else {
             decisionHandler(.allow)
             return
         }
-        // 开关关着：全部放行（与没有这个功能时完全一致）。
-        guard blockRedirectsEnabled else {
-            provisionalWasInitiated = true
-            decisionHandler(.allow)
+        // 跳出 App（v1.4.3 新增）：主框架导航到非 http/https 协议
+        // （bilibili://、meituan://、weixin://、alipays://、taobao://、
+        // itms-apps://、tel:、sms:、mailto: 等）就是要离开浏览器去别的
+        // App。开关开着时一律拦下（点链接触发的也拦），底部横幅询问
+        // 是否前往；about/data/blob/javascript 是页面内部协议，不算跳 App。
+        // 开关关着时不进这里，后面的流程与 v1.4.1 完全一致（放行）。
+        if blockRedirectsEnabled,
+           let target = navigationAction.request.url,
+           let scheme = target.scheme?.lowercased(),
+           !["http", "https", "about", "data", "blob", "javascript"].contains(scheme) {
+            promptAppJump(to: target)
+            decisionHandler(.cancel)
             return
         }
-        // 后退/前进/刷新：用户或应用明确发起，永不拦。
         switch navigationAction.navigationType {
-        case .backForward, .reload:
+        case .linkActivated, .formSubmitted, .formResubmitted, .backForward, .reload:
+            // 用户/应用明确发起：放行，并用掉点按额度
+            // （新页面随后的自动跳转不能再借这次点按放行）。
+            touchAllowanceAt = nil
+            if navigationAction.navigationType == .formSubmitted
+                || navigationAction.navigationType == .formResubmitted {
+                formRedirectGraceUntil = Date().addingTimeInterval(15)
+            }
             provisionalWasInitiated = true
             decisionHandler(.allow)
             return
-        case .linkActivated, .formSubmitted, .formResubmitted, .other:
+        case .other:
             break
         @unknown default:
             decisionHandler(.allow)
             return
         }
-        guard let target = navigationAction.request.url,
+
+        // 以下只剩 .other（JS/meta 跳转，或应用 load() 发起的加载）。
+        guard blockRedirectsEnabled,
+              let target = navigationAction.request.url,
               target.scheme == "http" || target.scheme == "https",
               let targetHost = target.host
         else {
-            // 非 http/https（深链、tel: 等）不拦。
+            // 开关关着/非 http(s)：放行。应用加载标记照常在提交时清除。
             provisionalWasInitiated = true
             decisionHandler(.allow)
             return
         }
-        // 应用发起的加载（地址栏/书签/历史/横幅“前往”等）及其跳转链：放行。
+
+        let now = Date()
+
+        // 应用发起的加载（地址栏/书签/历史等）及其跳转链：放行。
         if let pendingAt = pendingAppNavigationAt,
-           Date().timeIntervalSince(pendingAt) < 30 {
+           now.timeIntervalSince(pendingAt) < 30 {
             provisionalWasInitiated = true
             decisionHandler(.allow)
             return
         }
         pendingAppNavigationAt = nil
+
         // 用户/应用发起的导航提交前的服务端跳转链：放行
-        // （JS 在提交前跑不起来，这阶段只能是服务端链，如短链 302）。
+        // （JS 在提交前跑不起来，这阶段的 .other 只能是服务端链）。
         if provisionalInFlight, provisionalWasInitiated {
             decisionHandler(.allow)
             return
         }
+
         // 本标签还没提交过任何页面（首个页面还在路上）：放行。
         guard let committedHost else {
             provisionalWasInitiated = true
             decisionHandler(.allow)
             return
         }
-        // 同文档跳转（只改 #fragment，SPA 锚点/路由）：放行，不算跳转。
+
+        // 同文档跳转（只改 #fragment，SPA 锚点/路由）：放行，不算自动跳转。
         if let current = webView.url,
            target.scheme == current.scheme,
            targetHost == current.host,
@@ -481,30 +566,63 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
             decisionHandler(.allow)
             return
         }
-        switch navigationAction.navigationType {
-        case .linkActivated, .formSubmitted, .formResubmitted:
-            // 点链接/表单：同站直接放行（站内浏览顺畅）；
-            // 跨站先问（点按劫持遮罩就是跨站的点链接跳转）。
-            if targetHost == committedHost {
+
+        // 点按额度：点按后 1.2 秒内的第一次主框架导航视为点按触发。
+        let hasTouchAllowance = touchAllowanceAt.map {
+            now.timeIntervalSince($0) < 1.2
+        } ?? false
+        // 表单宽限：表单提交后 15 秒内的一次跨站跳转（网关流程）。
+        let hasFormGrace = formRedirectGraceUntil.map { now < $0 } ?? false
+
+        if targetHost != committedHost {
+            // 跨站：只有点按额度或表单宽限能放行，其余拦
+            // （含加载中触发的，不再等 didFinish）。
+            if hasTouchAllowance || hasFormGrace {
+                touchAllowanceAt = nil
+                formRedirectGraceUntil = nil
                 provisionalWasInitiated = true
                 decisionHandler(.allow)
-            } else {
-                promptRedirect(to: target, fromHost: committedHost)
-                decisionHandler(.cancel)
+                return
             }
-        default:
-            // 页面自己发起的跳转（JS/meta）：跨站同站都拦下询问，
-            // 没有任何静默放行窗口。
-            promptRedirect(to: target, fromHost: committedHost)
+            blockRedirect(targetHost: targetHost, fromHost: committedHost)
             decisionHandler(.cancel)
+            return
+        }
+
+        // 同站：提交后 10 秒内放行（登录后跳转等），点按/表单也放行；
+        // 更久之后无点按的同站自动跳转拦下。
+        let withinCommitGrace = committedAt.map {
+            now.timeIntervalSince($0) < 10
+        } ?? false
+        if withinCommitGrace || hasTouchAllowance || hasFormGrace {
+            if hasTouchAllowance { touchAllowanceAt = nil }
+            if hasFormGrace { formRedirectGraceUntil = nil }
+            provisionalWasInitiated = true
+            decisionHandler(.allow)
+            return
+        }
+        blockRedirect(targetHost: targetHost, fromHost: committedHost)
+        decisionHandler(.cancel)
+    }
+
+    /// 拦下一次自动跳转：计数 + 日志 + 提示（第一次必提示，
+    /// 之后 5 秒内不重复弹，计数照常累加并在下次提示里带上）。
+    private func blockRedirect(targetHost: String, fromHost: String) {
+        blockedRedirectCount += 1
+        logger.log("已拦截自动跳转：\(fromHost) -> \(targetHost)（累计 \(blockedRedirectCount) 次）",
+                   level: .warn, tag: "VideoSnifferBrowser")
+        if lastRedirectNoticeAt == nil
+            || Date().timeIntervalSince(lastRedirectNoticeAt!) > 5 {
+            lastRedirectNoticeAt = Date()
+            noticeMessage = "已拦截网页自动跳转到 \(targetHost)（本标签累计拦截 \(blockedRedirectCount) 次）。如影响正常使用，可在菜单的“更多工具”或设置里关闭“自动跳转拦截”。"
         }
     }
 
-    /// 拦下一次跳转：计数 + 日志 + 底部横幅询问是否前往。
+    /// 拦下一次跳出 App 的导航：计数 + 日志 + 底部横幅询问是否前往。
     /// 横幅已在时替换成最新目的地（只问最近一次，不排队弹一串）。
-    private func promptRedirect(to target: URL, fromHost: String) {
+    private func promptAppJump(to target: URL) {
         blockedRedirectCount += 1
-        logger.log("已拦截跳转并询问：\(fromHost) -> \(target.absoluteString)（累计 \(blockedRedirectCount) 次）",
+        logger.log("已拦截跳出 App 并询问：\(target.absoluteString)（累计 \(blockedRedirectCount) 次）",
                    level: .warn, tag: "VideoSnifferBrowser")
         pendingRedirect = PendingRedirect(url: target)
     }
@@ -541,6 +659,7 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         provisionalWasInitiated = false
         pendingAppNavigationAt = nil
         committedHost = webView.url?.host
+        committedAt = Date()
         // 换了页面：旧页面的待确认跳转与翻译状态都不再适用。
         pendingRedirect = nil
         translationGeneration += 1

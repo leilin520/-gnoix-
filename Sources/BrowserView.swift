@@ -505,8 +505,8 @@ struct BrowsingPageView: View {
             if !sniffer.videos.isEmpty {
                 snifferPill
             }
-            // 自动跳转拦截横幅（v1.4.2）：贴在页面底部、底部工具栏上方，
-            // 非模态——页面其它地方照常能点，问是否前往被拦的地址。
+            // 跳出 App 询问横幅（v1.4.3）：贴在页面底部、底部工具栏上方，
+            // 非模态——页面其它地方照常能点，问是否前往其他 App。
             if let pending = tab.pendingRedirect {
                 redirectPromptView(pending)
             }
@@ -558,7 +558,7 @@ struct BrowsingPageView: View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.uturn.forward")
                 .foregroundColor(.orange)
-            Text("网页试图跳转到 \(pending.displayText)，是否前往？")
+            Text("网页试图打开其他 App（\(pending.displayText)），是否前往？")
                 .font(.subheadline)
                 .lineLimit(2)
             Spacer()

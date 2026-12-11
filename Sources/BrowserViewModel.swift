@@ -244,7 +244,8 @@ final class BrowserViewModel: NSObject, ObservableObject {
         reloadSelectedTabIfBrowsing()
     }
 
-    /// 自动跳转拦截开关（默认关；开启后页面发起的跳转拦下并在底部询问，见 BrowserTab 导航代理）。
+    /// 自动跳转拦截开关（默认关；开启后浏览器内自动跳转按 v1.4.1 启发式
+    /// 拦下并提示，跳出 App 时在底部询问，见 BrowserTab 导航代理）。
     func setBlockRedirects(_ enabled: Bool) {
         guard enabled != blockRedirects else { return }
         blockRedirects = enabled
