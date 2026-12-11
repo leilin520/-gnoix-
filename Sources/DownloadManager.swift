@@ -977,6 +977,25 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         return formatter.string(from: Date())
     }
 
+    /// 把一份数据存进 Downloads 目录（长截屏、看图模式保存图片用），
+    /// 同名自动加后缀；存好返回文件地址，失败返回 nil。
+    /// 不进下载任务列表，文件页“已下载”里能看到。
+    func saveFileToDownloads(data: Data, fileName: String) -> URL? {
+        try? FileManager.default.createDirectory(
+            at: downloadsDirectory,
+            withIntermediateDirectories: true
+        )
+        let dest = uniqueDestination(fileName: fileName)
+        do {
+            try data.write(to: dest, options: [.atomic])
+            return dest
+        } catch {
+            logger?.log("保存文件到 Downloads 失败：\(error.localizedDescription)",
+                        level: .warn, tag: "VideoSnifferBrowser")
+            return nil
+        }
+    }
+
     /// 同名文件已存在时加 -1、-2 后缀。
     private func uniqueDestination(fileName: String) -> URL {
         let base = (fileName as NSString).deletingPathExtension

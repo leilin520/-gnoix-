@@ -24,6 +24,10 @@ struct SettingsView: View {
     @State private var engine: SearchEngine = .bing
     @State private var qualityHigh: Bool = true
     @State private var recordHistory: Bool = true
+    @State private var desktopMode: Bool = false
+    @State private var adBlock: Bool = true
+    @State private var blockRedirects: Bool = false
+    @State private var customPlayer: Bool = false
     @State private var usageBytes: Int64 = 0
     @State private var downloadedCount: Int = 0
     @State private var clearMessage: String = ""
@@ -108,7 +112,35 @@ struct SettingsView: View {
                     .onChange(of: recordHistory) { newValue in
                         applyRecordHistory(newValue)
                     }
-                Text("关闭后不再记录新访问的页面，已有历史不受影响。")
+                Text("关闭后不再记录新访问的页面，已有历史不受影响。无痕标签页永不记录。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Toggle("桌面模式（电脑版 UA）", isOn: $desktopMode)
+                    .onChange(of: desktopMode) { newValue in
+                        applyDesktopMode(newValue)
+                    }
+                Text("打开后以桌面 Safari 的身份访问网站，当前页会刷新；个别站点仍按屏幕宽度给手机版。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Toggle("广告拦截", isOn: $adBlock)
+                    .onChange(of: adBlock) { newValue in
+                        applyAdBlock(newValue)
+                    }
+                Text("拦截常见广告域名与广告位（内置小规则集，不是全量过滤；不拦媒体与统计域名，尽量不误伤）。切换后刷新当前页生效。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Toggle("自动跳转拦截", isOn: $blockRedirects)
+                    .onChange(of: blockRedirects) { newValue in
+                        applyBlockRedirects(newValue)
+                    }
+                Text("页面加载完成后，非点按触发的跨站自动跳转会被拦下。个别登录/支付流程可能受影响，遇到时关掉即可。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Toggle("自定义播放器", isOn: $customPlayer)
+                    .onChange(of: customPlayer) { newValue in
+                        applyCustomPlayer(newValue)
+                    }
+                Text("打开后点网页视频会用插件自己的播放器播放；没有直链的分片拼流解析不了时会恢复页面播放并提示。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -159,6 +191,26 @@ struct SettingsView: View {
             } else if let viewModel {
                 recordHistory = viewModel.recordHistory
             }
+            if let desktop = context.preferences.string(forKey: BrowserViewModel.prefDesktopMode) {
+                desktopMode = desktop == "on"
+            } else if let viewModel {
+                desktopMode = viewModel.desktopMode
+            }
+            if let ad = context.preferences.string(forKey: BrowserViewModel.prefAdBlock) {
+                adBlock = ad != "off"
+            } else if let viewModel {
+                adBlock = viewModel.adBlockEnabled
+            }
+            if let redirects = context.preferences.string(forKey: BrowserViewModel.prefBlockRedirects) {
+                blockRedirects = redirects == "on"
+            } else if let viewModel {
+                blockRedirects = viewModel.blockRedirects
+            }
+            if let player = context.preferences.string(forKey: BrowserViewModel.prefCustomPlayer) {
+                customPlayer = player == "on"
+            } else if let viewModel {
+                customPlayer = viewModel.customPlayerEnabled
+            }
             backgroundThumbnail = viewModel?.backgroundImage
                 ?? HomeBackground.loadImage(from: context.storage.dataDirectory)
             refreshUsage()
@@ -188,6 +240,38 @@ struct SettingsView: View {
             viewModel.setRecordHistory(record)
         } else {
             context.preferences.set(record ? "on" : "off", forKey: BrowserViewModel.prefRecordHistory)
+        }
+    }
+
+    private func applyDesktopMode(_ desktop: Bool) {
+        if let viewModel {
+            viewModel.setDesktopMode(desktop)
+        } else {
+            context.preferences.set(desktop ? "on" : "off", forKey: BrowserViewModel.prefDesktopMode)
+        }
+    }
+
+    private func applyAdBlock(_ enabled: Bool) {
+        if let viewModel {
+            viewModel.setAdBlockEnabled(enabled)
+        } else {
+            context.preferences.set(enabled ? "on" : "off", forKey: BrowserViewModel.prefAdBlock)
+        }
+    }
+
+    private func applyBlockRedirects(_ enabled: Bool) {
+        if let viewModel {
+            viewModel.setBlockRedirects(enabled)
+        } else {
+            context.preferences.set(enabled ? "on" : "off", forKey: BrowserViewModel.prefBlockRedirects)
+        }
+    }
+
+    private func applyCustomPlayer(_ enabled: Bool) {
+        if let viewModel {
+            viewModel.setCustomPlayerEnabled(enabled)
+        } else {
+            context.preferences.set(enabled ? "on" : "off", forKey: BrowserViewModel.prefCustomPlayer)
         }
     }
 

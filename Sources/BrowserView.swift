@@ -161,6 +161,13 @@ struct HomePageView: View {
                     .foregroundColor(.primary)
                     .padding(.top, 56)
 
+                if tab.isIncognito {
+                    Label("无痕模式 · 不记录历史，关标签即清除数据", systemImage: "eye.slash")
+                        .font(.caption)
+                        .foregroundColor(.purple)
+                        .padding(.top, 10)
+                }
+
                 searchBar
                     .padding(.horizontal, 24)
                     .padding(.top, 28)
@@ -445,9 +452,25 @@ struct BrowsingPageView: View {
             }
             WebViewContainer(webView: tab.webView, tab: tab)
                 .id(tab.id)
+            if tab.isFindBarVisible {
+                FindInPageBar(tab: tab)
+            }
             if !sniffer.videos.isEmpty {
                 snifferPill
             }
+        }
+        // 自定义播放器：点网页视频后弹插件自己的播放页。
+        .sheet(item: $tab.customPlayerRequest) { request in
+            RemoteVideoPlayerSheet(request: request)
+        }
+        // 一次性提示（自动跳转被拦截、自定义播放器解析不了等）。
+        .alert("提示", isPresented: Binding(
+            get: { tab.noticeMessage != nil },
+            set: { if !$0 { tab.noticeMessage = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(tab.noticeMessage ?? "")
         }
     }
 
@@ -475,6 +498,16 @@ struct BrowsingPageView: View {
                 Button("取消") { isEditingAddress = false }
                     .font(.subheadline)
             } else {
+                // 无痕标识：让用户一眼知道当前是无痕标签。
+                if tab.isIncognito {
+                    Text("无痕")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.purple.opacity(0.18))
+                        .foregroundColor(.purple)
+                        .clipShape(Capsule())
+                }
                 Button(action: startAddressEdit) {
                     Text(tab.pageTitle.isEmpty ? (tab.currentURL?.absoluteString ?? "新标签页") : tab.pageTitle)
                         .font(.subheadline)
@@ -611,6 +644,7 @@ struct TabSwitcherView: View {
                         )
                     }
                     newTabCard
+                    newIncognitoTabCard
                 }
                 .padding()
             }
@@ -646,6 +680,24 @@ struct TabSwitcherView: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }
     }
+
+    private var newIncognitoTabCard: some View {
+        Button(action: {
+            _ = viewModel.newIncognitoTab()
+            dismiss()
+        }) {
+            VStack(spacing: 8) {
+                Image(systemName: "eye.slash")
+                    .font(.title2)
+                Text("无痕标签页")
+                    .font(.subheadline)
+            }
+            .foregroundColor(.purple)
+            .frame(maxWidth: .infinity, minHeight: 100)
+            .background(Color.purple.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
 }
 
 struct TabCardView: View {
@@ -657,9 +709,20 @@ struct TabCardView: View {
     var body: some View {
         Button(action: onSelect) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(tab.displayTitle)
-                    .font(.subheadline.bold())
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(tab.displayTitle)
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                    if tab.isIncognito {
+                        Text("无痕")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.purple.opacity(0.18))
+                            .foregroundColor(.purple)
+                            .clipShape(Capsule())
+                    }
+                }
                 Text(tab.currentURL?.absoluteString ?? (tab.isShowingHome ? "起始页" : ""))
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -695,13 +758,17 @@ struct MenuSheetView: View {
     @ObservedObject var sniffer: SnifferStore
 
     @Environment(\.dismiss) private var dismiss
-    /// 画中画失败/无视频时的提示文案。
-    @State private var pipMessage: String?
+    /// 菜单内一次性提示（画中画失败、复制成功、添加结果、长截屏结果等）。
+    @State private var menuMessage: String?
+    /// 分享网页 / 长截屏保存后待分享的文件。
+    @State private var shareItems: ShareItems?
+    /// 长截屏进行中（防重复点）。
+    @State private var isCapturing = false
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
+                Section("常用") {
                     Button(action: {
                         _ = viewModel.bookmarkCurrentPage()
                         dismiss()
@@ -711,16 +778,89 @@ struct MenuSheetView: View {
                             systemImage: isBookmarked ? "bookmark.fill" : "bookmark"
                         )
                     }
-                    .disabled(!canBookmark)
+                    .disabled(!canUsePage)
+                    Button(action: addToHome) {
+                        Label("添加到主页", systemImage: "house")
+                    }
+                    .disabled(!canUsePage)
+                    Button(action: copyURL) {
+                        Label("复制 URL", systemImage: "doc.on.doc")
+                    }
+                    .disabled(!canUsePage)
+                    Button(action: sharePage) {
+                        Label("分享网页", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(!canUsePage)
+                }
+                Section("工具") {
+                    Button(action: {
+                        tab.isFindBarVisible = true
+                        dismiss()
+                    }) {
+                        Label("页内搜索", systemImage: "magnifyingglass")
+                    }
+                    .disabled(!canUsePage)
+                    NavigationLink(destination: ReaderView(tab: tab)) {
+                        Label("阅读模式", systemImage: "doc.text")
+                    }
+                    .disabled(!canUsePage)
+                    NavigationLink(destination: ExtractTextView(tab: tab)) {
+                        Label("提取正文", systemImage: "text.alignleft")
+                    }
+                    .disabled(!canUsePage)
+                    NavigationLink(
+                        destination: ImageGalleryView(tab: tab, downloads: viewModel.downloads)
+                    ) {
+                        Label("看图模式", systemImage: "photo.on.rectangle.angled")
+                    }
+                    .disabled(!canUsePage)
+                    Button(action: captureLongScreenshot) {
+                        if isCapturing {
+                            Label("正在长截屏…", systemImage: "camera.viewfinder")
+                        } else {
+                            Label("长截屏", systemImage: "camera.viewfinder")
+                        }
+                    }
+                    .disabled(!canUsePage || isCapturing)
+                    Button(action: translatePage) {
+                        Label("网页翻译", systemImage: "character.book.closed")
+                    }
+                    .disabled(!canUsePage)
                     Button(action: enterPictureInPicture) {
                         Label("画中画播放", systemImage: "pip.enter")
                     }
-                    .disabled(tab.isShowingHome || tab.currentURL == nil)
+                    .disabled(!canUsePage)
                     NavigationLink(destination: SnifferPanelView(tab: tab, sniffer: sniffer)) {
                         Label("嗅探到的视频（\(sniffer.videos.count)）", systemImage: "video.badge.plus")
                     }
                 }
-                Section {
+                Section("开关") {
+                    Toggle(isOn: Binding(
+                        get: { viewModel.desktopMode },
+                        set: { viewModel.setDesktopMode($0) }
+                    )) {
+                        Label("桌面模式（电脑版 UA）", systemImage: "desktopcomputer")
+                    }
+                    Toggle(isOn: Binding(
+                        get: { viewModel.adBlockEnabled },
+                        set: { viewModel.setAdBlockEnabled($0) }
+                    )) {
+                        Label("广告拦截", systemImage: "shield.lefthalf.filled")
+                    }
+                    Toggle(isOn: Binding(
+                        get: { viewModel.blockRedirects },
+                        set: { viewModel.setBlockRedirects($0) }
+                    )) {
+                        Label("自动跳转拦截", systemImage: "arrow.uturn.forward")
+                    }
+                    Toggle(isOn: Binding(
+                        get: { viewModel.customPlayerEnabled },
+                        set: { viewModel.setCustomPlayerEnabled($0) }
+                    )) {
+                        Label("自定义播放器", systemImage: "play.rectangle")
+                    }
+                }
+                Section("入口") {
                     NavigationLink(destination: BookmarksView(viewModel: viewModel, bookmarks: viewModel.bookmarks)) {
                         Label("书签", systemImage: "bookmark")
                     }
@@ -730,8 +870,12 @@ struct MenuSheetView: View {
                     NavigationLink(destination: FilesView(downloads: viewModel.downloads)) {
                         Label("文件", systemImage: "folder")
                     }
-                }
-                Section {
+                    Button(action: {
+                        _ = viewModel.newIncognitoTab()
+                        dismiss()
+                    }) {
+                        Label("无痕标签页", systemImage: "eye.slash")
+                    }
                     NavigationLink(destination: SettingsView(context: viewModel.context, viewModel: viewModel)) {
                         Label("设置", systemImage: "gear")
                     }
@@ -739,14 +883,92 @@ struct MenuSheetView: View {
             }
             .navigationTitle("菜单")
             .navigationBarTitleDisplayMode(.inline)
-            .alert("画中画", isPresented: Binding(
-                get: { pipMessage != nil },
-                set: { if !$0 { pipMessage = nil } }
+            .sheet(item: $shareItems) { item in
+                ShareSheet(items: item.items)
+            }
+            .alert("提示", isPresented: Binding(
+                get: { menuMessage != nil },
+                set: { if !$0 { menuMessage = nil } }
             )) {
                 Button("好", role: .cancel) {}
             } message: {
-                Text(pipMessage ?? "")
+                Text(menuMessage ?? "")
             }
+        }
+    }
+
+    /// 待分享内容（sheet item 需要 Identifiable）。
+    private struct ShareItems: Identifiable {
+        let id = UUID()
+        let items: [Any]
+    }
+
+    /// 当前是否在浏览一个 http(s) 页面（首页时页面类功能不可用）。
+    private var canUsePage: Bool {
+        guard !tab.isShowingHome,
+              let url = tab.currentURL,
+              let scheme = url.scheme else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
+    private var isBookmarked: Bool {
+        guard let url = tab.currentURL else { return false }
+        return viewModel.bookmarks.contains(url: url)
+    }
+
+    // MARK: 常用动作
+
+    private func addToHome() {
+        switch viewModel.addCurrentPageToHome() {
+        case .added:
+            menuMessage = "已添加到主页常用网址。"
+        case .alreadyExists:
+            menuMessage = "这个页面已经在主页常用网址里了。"
+        case .full:
+            menuMessage = "主页常用网址已满（24 个），先删掉一个再添加。"
+        case .notBrowsing:
+            menuMessage = "当前没有可添加的页面。"
+        }
+    }
+
+    private func copyURL() {
+        guard let url = tab.currentURL else { return }
+        UIPasteboard.general.string = url.absoluteString
+        menuMessage = "已复制 URL。"
+    }
+
+    private func sharePage() {
+        guard let url = tab.currentURL else { return }
+        let title = tab.pageTitle.isEmpty ? url.absoluteString : tab.pageTitle
+        shareItems = ShareItems(items: [title, url])
+    }
+
+    // MARK: 工具动作
+
+    /// 长截屏：全页快照存进 Downloads，再弹分享单（也可去“文件”里找）。
+    private func captureLongScreenshot() {
+        isCapturing = true
+        tab.captureFullPage { result in
+            isCapturing = false
+            switch result {
+            case .success(let saved):
+                if saved.truncated {
+                    menuMessage = "页面太长，只截了前一部分。已保存到“文件”：\(saved.url.lastPathComponent)"
+                } else {
+                    shareItems = ShareItems(items: [saved.url])
+                }
+            case .failure(let error):
+                menuMessage = "长截屏失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// 网页翻译：在新标签打开翻译后的页面（依赖翻译服务可用性）。
+    private func translatePage() {
+        if viewModel.openTranslation() {
+            dismiss()
+        } else {
+            menuMessage = "当前页面无法翻译。"
         }
     }
 
@@ -757,23 +979,13 @@ struct MenuSheetView: View {
             case .started:
                 dismiss()
             case .noVideo:
-                pipMessage = "当前页面没有找到视频。"
+                menuMessage = "当前页面没有找到视频。"
             case .unsupported:
-                pipMessage = "当前页面的视频不支持画中画。"
+                menuMessage = "当前页面的视频不支持画中画。"
             case .failed(let detail):
-                pipMessage = "画中画启动失败：\(detail)"
+                menuMessage = "画中画启动失败：\(detail)"
             }
         }
-    }
-
-    private var canBookmark: Bool {
-        guard let url = tab.currentURL, let scheme = url.scheme else { return false }
-        return scheme == "http" || scheme == "https"
-    }
-
-    private var isBookmarked: Bool {
-        guard let url = tab.currentURL else { return false }
-        return viewModel.bookmarks.contains(url: url)
     }
 }
 

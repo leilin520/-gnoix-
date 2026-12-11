@@ -6,5 +6,5 @@
   "entryClass": "VideoSnifferBrowserPluginEntry",
   "id": "video-sniffer-browser",
   "name": "嗅探浏览器",
-  "version": "1.3.1"
+  "version": "1.4.0"
 }

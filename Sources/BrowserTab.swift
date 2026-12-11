@@ -41,6 +41,21 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     /// 本标签的嗅探结果
     let sniffer = SnifferStore()
 
+    /// 无痕标签（v1.4.0）：非持久化数据存储（Cookie/站点数据不落盘），
+    /// 不记历史；关掉标签数据即丢弃。
+    let isIncognito: Bool
+
+    // MARK: - v1.4.0 工具状态
+
+    /// 页内搜索条是否显示（菜单里打开，浏览页底部呈现）。
+    @Published var isFindBarVisible: Bool = false
+    @Published private(set) var findMatchCount: Int = 0
+    @Published private(set) var findCurrentIndex: Int = -1
+    /// 自定义播放器待播请求（浏览页据此弹播放页）。
+    @Published var customPlayerRequest: CustomPlayerRequest?
+    /// 一次性提示（自动跳转被拦截、自定义播放器解析不了等），浏览页弹 alert。
+    @Published var noticeMessage: String?
+
     /// 标签卡显示的标题：有标题用标题，否则用域名，没有页面时显示“起始页”。
     var displayTitle: String {
         if !pageTitle.isEmpty { return pageTitle }
@@ -68,6 +83,28 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     /// 已从主页发起导航、等第一个页面提交时记录边界。
     private var pendingHomeBoundaryCapture = false
 
+    // MARK: - v1.4.0 开关状态（由 ViewModel 统一推送，偏好在 ViewModel 里）
+
+    /// 桌面 UA 模式（false = 手机模式，系统默认 UA）。
+    private var desktopUAEnabled = false
+    /// 广告拦截（默认开，规则保守，见 AdBlocker）。
+    private var adBlockEnabled = true
+    /// 自定义播放器（点网页视频用插件播放器播）。
+    private var customPlayerEnabled = false
+    /// 自动跳转拦截（默认关）。
+    private var blockRedirectsEnabled = false
+    /// 最近一次点链接的时间（自动跳转拦截的启发判断用）。
+    private var lastLinkActivationAt: Date?
+    /// 当前页是否已加载完成（加载中的跳转链不拦，只拦加载完后的自动跳转）。
+    private var pageDidFinishLoading = false
+    /// 自动跳转拦截提示节流（避免广告脚本反复跳转时 alert 刷屏）。
+    private var lastRedirectNoticeAt: Date?
+
+    /// 桌面模式 UA（macOS Safari）。只改 UA 字符串，触摸/视口仍是手机的，
+    /// 个别站点还会按屏幕宽度给手机版，属 UA 切换的固有限制。
+    static let desktopUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+
     /// 持有 WKWebView：标签切换不重建 WebView，浏览状态不丢。
     /// 懒创建：首页标签在真正导航前不建 WebView。
     lazy var webView: WKWebView = {
@@ -78,14 +115,15 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         // 与宿主的音频会话，插件这边只能把开关打开。
         config.allowsPictureInPictureMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        // v1.4.0 无痕：非持久化存储，Cookie/缓存/站点数据只在内存里，
+        // 关标签即丢弃，也不进普通标签的存储。
+        if isIncognito {
+            config.websiteDataStore = .nonPersistent()
+        }
 
         let controller = WKUserContentController()
-        controller.addUserScript(WKUserScript(
-            source: Self.xhrHookScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
-        ))
         controller.add(self, name: "vsbVideoFound")
+        controller.add(self, name: "vsbCustomPlayer")
         config.userContentController = controller
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -93,7 +131,18 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         // v1.2.2：不用 WKWebView 自带的左右滑前进/后退手势，改由 WebViewContainer
         // 的左缘右滑手势处理（回上一页；已在第一页再右滑回主页），避免两个手势打架。
         webView.allowsBackForwardNavigationGestures = false
+        // v1.4.0 桌面 UA（开关在建 WebView 前就推送过来的情况）。
+        if desktopUAEnabled {
+            webView.customUserAgent = Self.desktopUserAgent
+        }
         self.webViewCreated = true
+        // 注入脚本（XHR 钩子 + 自定义播放器监听）与广告规则表。
+        // 注意：这里还在 lazy webView 的初始化里，必须把 controller 传进去，
+        // 不能在 refreshUserScripts 里再访问 self.webView（lazy 重入）。
+        self.refreshUserScripts(controller: controller)
+        if adBlockEnabled {
+            attachAdBlocker(controller: controller)
+        }
 
         // 加载进度 KVO（在这里建：WebView 第一次被用到时才建观察）。
         self.progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, change in
@@ -105,10 +154,78 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         return webView
     }()
 
-    init(owner: BrowserViewModel, logger: GnoixLogging) {
+    init(owner: BrowserViewModel, logger: GnoixLogging, isIncognito: Bool = false) {
         self.owner = owner
         self.logger = logger
+        self.isIncognito = isIncognito
         super.init()
+    }
+
+    // MARK: - v1.4.0 开关（ViewModel 推送；WebView 未建时只记状态，建时生效）
+
+    /// 桌面/手机 UA。已建 WebView 立即换 UA（刷新由 ViewModel 触发当前页）。
+    func applyUserAgent(desktop: Bool) {
+        desktopUAEnabled = desktop
+        guard webViewCreated else { return }
+        webView.customUserAgent = desktop ? Self.desktopUserAgent : nil
+    }
+
+    /// 广告拦截：挂/摘规则表（对之后的导航生效；当前页由 ViewModel 刷新）。
+    func setAdBlocking(_ enabled: Bool) {
+        adBlockEnabled = enabled
+        guard webViewCreated else { return }
+        let controller = webView.configuration.userContentController
+        if enabled {
+            attachAdBlocker(controller: controller)
+        } else {
+            AdBlocker.detach(from: controller)
+        }
+    }
+
+    /// 挂广告规则表（编译是异步的：完成时复查开关，
+    /// 编译期间用户关掉开关就不要再挂上去）。
+    private func attachAdBlocker(controller: WKUserContentController) {
+        AdBlocker.ruleList { [weak self] list in
+            guard let self, self.adBlockEnabled, let list else { return }
+            controller.remove(list)
+            controller.add(list)
+        }
+    }
+
+    /// 自定义播放器：重刷注入脚本（之后打开的页面按新开关）+
+    /// 直接改当前页的标志位（当前页立即生效，不用刷新）。
+    func setCustomPlayer(_ enabled: Bool) {
+        customPlayerEnabled = enabled
+        guard webViewCreated else { return }
+        refreshUserScripts()
+        webView.evaluateJavaScript(
+            "window.__vsbCustomPlayerOn = \(enabled ? "true" : "false");",
+            completionHandler: nil
+        )
+    }
+
+    /// 自动跳转拦截（只记状态，导航代理里判断）。
+    func setBlockRedirects(_ enabled: Bool) {
+        blockRedirectsEnabled = enabled
+    }
+
+    /// 重建注入脚本集：XHR/fetch 嗅探钩子（全框架）+ 自定义播放器监听
+    /// （主框架，带当前开关初始值）。消息处理器不在脚本集里，不受影响。
+    /// controller 参数供 lazy webView 初始化时传入（那时不能访问 self.webView）。
+    private func refreshUserScripts(controller: WKUserContentController? = nil) {
+        guard webViewCreated else { return }
+        let controller = controller ?? webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        controller.addUserScript(WKUserScript(
+            source: Self.xhrHookScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        controller.addUserScript(WKUserScript(
+            source: PageScripts.customPlayerScript(enabled: customPlayerEnabled),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
     }
 
     // MARK: - 导航
@@ -209,6 +326,57 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
     // MARK: - WKNavigationDelegate
 
+    /// 自动跳转拦截（v1.4.0，默认关）：开关打开时，页面加载完成之后
+    /// 非用户点按触发的跨站主框架跳转（JS/meta 自动跳转、广告劫持）拦下。
+    /// 启发式、刻意保守：点链接、表单提交、前进/后退/刷新、同站跳转、
+    /// 加载中的跳转链、同文档跳转一律放行；点链接后 2 秒内的跳转也放行
+    /// （很多站是点链接后 JS 再跳）。代价：个别登录/支付流程的跨站
+    /// JS 跳转会被拦，用户可在菜单里关掉此开关。
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.navigationType == .linkActivated {
+            lastLinkActivationAt = Date()
+            decisionHandler(.allow)
+            return
+        }
+        guard blockRedirectsEnabled,
+              navigationAction.navigationType == .other,
+              navigationAction.targetFrame?.isMainFrame ?? true,
+              pageDidFinishLoading,
+              let target = navigationAction.request.url,
+              let current = webView.url,
+              let targetHost = target.host,
+              let currentHost = current.host,
+              targetHost != currentHost,
+              target.scheme == "http" || target.scheme == "https"
+        else {
+            decisionHandler(.allow)
+            return
+        }
+        if let lastTap = lastLinkActivationAt,
+           Date().timeIntervalSince(lastTap) < 2 {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+        logger.log("已拦截自动跳转：\(currentHost) -> \(targetHost)",
+                   level: .warn, tag: "VideoSnifferBrowser")
+        // 提示节流：广告脚本可能反复尝试跳转，别让 alert 刷屏。
+        if lastRedirectNoticeAt == nil
+            || Date().timeIntervalSince(lastRedirectNoticeAt!) > 15 {
+            lastRedirectNoticeAt = Date()
+            noticeMessage = "已拦截一次网页自动跳转（\(targetHost)）。如影响正常使用，可在菜单里关闭“自动跳转拦截”。"
+        }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        isLoading = true
+        pageDidFinishLoading = false
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         defer { decisionHandler(.allow) }
         guard let http = navigationResponse.response as? HTTPURLResponse,
@@ -243,9 +411,14 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
+        pageDidFinishLoading = true
         syncNavigationState()
         recordHistoryIfNeeded()
         scanPageForVideos()
+        // 换了页面：旧页面的页内搜索高亮已不存在，计数清零
+        // （搜索条还开着时用户改输入会重新搜）。
+        findMatchCount = 0
+        findCurrentIndex = -1
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -270,9 +443,11 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         canGoForward = webView.canGoForward
     }
 
-    /// 加载完成记一条历史（仅 http/https，且设置里开启了历史记录）。
+    /// 加载完成记一条历史（仅 http/https，且设置里开启了历史记录；
+    /// 无痕标签永不记）。
     private func recordHistoryIfNeeded() {
-        guard let owner, owner.recordHistory,
+        guard !isIncognito,
+              let owner, owner.recordHistory,
               let url = currentURL,
               let scheme = url.scheme,
               scheme == "http" || scheme == "https" else { return }
@@ -280,15 +455,241 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         owner.history.add(title: title, url: url)
     }
 
-    // MARK: - WKScriptMessageHandler（XHR/fetch 钩子回传）
+    // MARK: - WKScriptMessageHandler（XHR/fetch 钩子 + 自定义播放器回传）
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "vsbVideoFound",
-              let body = message.body as? [String: Any],
-              let raw = body["url"] as? String,
-              let url = URL(string: raw) else { return }
-        if let video = Sniffer.detectByURL(url, page: webView.url, pageTitle: webView.title) {
-            sniffer.add(video)
+        switch message.name {
+        case "vsbVideoFound":
+            guard let body = message.body as? [String: Any],
+                  let raw = body["url"] as? String,
+                  let url = URL(string: raw) else { return }
+            if let video = Sniffer.detectByURL(url, page: webView.url, pageTitle: webView.title) {
+                sniffer.add(video)
+            }
+        case "vsbCustomPlayer":
+            guard customPlayerEnabled,
+                  let body = message.body as? [String: Any] else { return }
+            let raw = (body["url"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (body["title"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            handleCustomPlayerTap(rawURL: raw, title: title)
+        default:
+            break
+        }
+    }
+
+    /// 自定义播放器点按：地址是 http(s) 直链/HLS 就用插件播放器播；
+    /// 是 blob:/空（MSE 拼流）就拿嗅探到的地址兜底（优先直链，其次 HLS）；
+    /// 还解析不了就恢复页面播放并提示，不让用户卡在暂停的页面上。
+    private func handleCustomPlayerTap(rawURL: String, title: String) {
+        var resolved: URL?
+        if let url = URL(string: rawURL),
+           url.scheme == "http" || url.scheme == "https" {
+            resolved = url
+        } else {
+            let candidates = sniffer.videos.filter {
+                $0.url.scheme == "http" || $0.url.scheme == "https"
+            }
+            resolved = candidates.first(where: { !$0.kind.isHLS })?.url
+                ?? candidates.first?.url
+        }
+        guard let videoURL = resolved else {
+            webView.evaluateJavaScript(PageScripts.resumePageVideo, completionHandler: nil)
+            noticeMessage = "这个视频没有可直接播放的地址（可能是分片拼流），已恢复页面播放。可以试试长按视频下载，或关掉“自定义播放器”。"
+            return
+        }
+        let referer = currentURL?.absoluteString
+        let userAgent = desktopUAEnabled ? Self.desktopUserAgent : nil
+        let displayTitle = title.isEmpty ? pageTitle : title
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self else { return }
+            Task { @MainActor in
+                self.customPlayerRequest = CustomPlayerRequest(
+                    url: videoURL,
+                    title: displayTitle,
+                    referer: referer,
+                    cookieHeader: Self.cookieHeader(from: cookies, for: videoURL),
+                    userAgent: userAgent
+                )
+            }
+        }
+    }
+
+    /// 按域名匹配拼 Cookie 头（与下载带 Cookie 同理，很多站点校验）。
+    private static func cookieHeader(from cookies: [HTTPCookie], for url: URL) -> String? {
+        guard let host = url.host else { return nil }
+        let matched = cookies.filter { cookie in
+            let domain = cookie.domain.hasPrefix(".")
+                ? String(cookie.domain.dropFirst())
+                : cookie.domain
+            return host == domain || host.hasSuffix("." + domain)
+        }
+        guard !matched.isEmpty else { return nil }
+        return matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    // MARK: - 页内搜索（v1.4.0）
+
+    func findInPage(_ query: String) {
+        runFindScript(PageScripts.findSearch, arguments: ["q": query])
+    }
+
+    func findNext() {
+        runFindScript(PageScripts.findNext, arguments: [:])
+    }
+
+    func findPrevious() {
+        runFindScript(PageScripts.findPrevious, arguments: [:])
+    }
+
+    /// 关闭搜索条并清除高亮、还原 DOM。
+    func closeFindBar() {
+        isFindBarVisible = false
+        clearFindHighlights()
+    }
+
+    func clearFindHighlights() {
+        findMatchCount = 0
+        findCurrentIndex = -1
+        guard webViewCreated else { return }
+        webView.evaluateJavaScript(PageScripts.findClear, completionHandler: nil)
+    }
+
+    private func runFindScript(_ script: String, arguments: [String: Any]) {
+        webView.callAsyncJavaScript(
+            script,
+            arguments: arguments,
+            in: nil,
+            in: .page
+        ) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let value):
+                if let dict = value as? [String: Any] {
+                    self.findMatchCount = (dict["count"] as? NSNumber)?.intValue ?? 0
+                    self.findCurrentIndex = (dict["index"] as? NSNumber)?.intValue ?? -1
+                }
+            case .failure(let error):
+                self.logger.log("页内搜索失败：\(error.localizedDescription)",
+                                level: .warn, tag: "VideoSnifferBrowser")
+            }
+        }
+    }
+
+    // MARK: - 正文提取 / 看图 / 长截屏（v1.4.0）
+
+    /// 提取正文（阅读模式与提取正文共用）。失败/太短返回 nil 或短内容，
+    /// 调用方按 isSubstantial 判断提示。
+    func extractArticle(completion: @escaping (ArticleContent?) -> Void) {
+        webView.evaluateJavaScript(PageScripts.extractArticle) { [weak self] result, error in
+            if let error {
+                self?.logger.log("正文提取失败：\(error.localizedDescription)",
+                                 level: .warn, tag: "VideoSnifferBrowser")
+                completion(nil)
+                return
+            }
+            guard let json = result as? String,
+                  let data = json.data(using: .utf8),
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                completion(nil)
+                return
+            }
+            let title = (dict["title"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let paragraphs = (dict["paragraphs"] as? [String] ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            completion(ArticleContent(title: title, paragraphs: paragraphs))
+        }
+    }
+
+    /// 收集页面图片（看图模式）。
+    func collectImages(completion: @escaping ([PageImage]) -> Void) {
+        webView.evaluateJavaScript(PageScripts.collectImages) { [weak self] result, error in
+            if let error {
+                self?.logger.log("图片收集失败：\(error.localizedDescription)",
+                                 level: .warn, tag: "VideoSnifferBrowser")
+                completion([])
+                return
+            }
+            guard let json = result as? String,
+                  let data = json.data(using: .utf8),
+                  let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+            else {
+                completion([])
+                return
+            }
+            let images: [PageImage] = items.compactMap { item in
+                guard let raw = item["url"] as? String,
+                      let url = URL(string: raw) else { return nil }
+                return PageImage(
+                    url: url,
+                    width: (item["w"] as? NSNumber)?.intValue ?? 0,
+                    height: (item["h"] as? NSNumber)?.intValue ?? 0
+                )
+            }
+            completion(images)
+        }
+    }
+
+    /// 长截屏：按页面全高快照（高度上限 10000pt，超出的部分截断并在
+    /// 结果里标明），PNG 存进 Downloads（相册权限属于宿主，不假设有），
+    /// 返回保存好的文件地址供分享。文件名 = 页面标题 + 时间戳。
+    func captureFullPage(completion: @escaping (Result<(url: URL, truncated: Bool), Error>) -> Void) {
+        let sizeScript = """
+        (function(){
+          var h = Math.max(
+            document.body ? document.body.scrollHeight : 0,
+            document.documentElement ? document.documentElement.scrollHeight : 0
+          );
+          return h;
+        })()
+        """
+        webView.evaluateJavaScript(sizeScript) { [weak self] result, _ in
+            guard let self else { return }
+            let pageHeight = (result as? NSNumber)?.doubleValue ?? 0
+            let width = self.webView.bounds.width
+            let viewportHeight = self.webView.bounds.height
+            let maxHeight: CGFloat = 10000
+            let targetHeight = min(max(CGFloat(pageHeight), viewportHeight), maxHeight)
+            let truncated = CGFloat(pageHeight) > maxHeight
+            let config = WKSnapshotConfiguration()
+            config.rect = CGRect(x: 0, y: 0, width: width, height: targetHeight)
+            config.snapshotWidth = NSNumber(value: Double(width))
+            self.webView.takeSnapshot(with: config) { [weak self] image, error in
+                guard let self else { return }
+                if let error {
+                    completion(.failure(error))
+                    return
+                }
+                guard let image, let data = image.pngData() else {
+                    completion(.failure(NSError(
+                        domain: "VideoSnifferBrowser",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "截屏失败：没有生成图片"]
+                    )))
+                    return
+                }
+                let base = DownloadManager.sanitizeFileName(
+                    self.pageTitle.isEmpty ? (self.currentURL?.host ?? "网页长截屏") : self.pageTitle
+                )
+                let formatter = DateFormatter()
+                formatter.dateFormat = "yyyyMMdd-HHmmss"
+                let fileName = "\(base.isEmpty ? "网页长截屏" : base)-\(formatter.string(from: Date())).png"
+                guard let owner = self.owner,
+                      let saved = owner.downloads.saveFileToDownloads(data: data, fileName: fileName)
+                else {
+                    completion(.failure(NSError(
+                        domain: "VideoSnifferBrowser",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "截屏保存失败：写文件出错"]
+                    )))
+                    return
+                }
+                completion(.success((url: saved, truncated: truncated)))
+            }
         }
     }
 
@@ -400,6 +801,7 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         progressObservation?.invalidate()
         progressObservation = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "vsbVideoFound")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "vsbCustomPlayer")
         webView.stopLoading()
     }
 

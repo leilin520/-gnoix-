@@ -26,6 +26,11 @@ final class BrowserViewModel: NSObject, ObservableObject {
     static let prefSearchEngine = "video-sniffer-browser.searchEngine"
     static let prefDownloadQuality = "video-sniffer-browser.downloadQuality" // "high" | "medium"
     static let prefRecordHistory = "video-sniffer-browser.recordHistory" // "on" | "off"，缺省 on
+    // v1.4.0 开关（均 "on" | "off"）：
+    static let prefDesktopMode = "video-sniffer-browser.desktopMode" // 缺省 off（手机模式）
+    static let prefAdBlock = "video-sniffer-browser.adBlock" // 缺省 on（规则保守）
+    static let prefBlockRedirects = "video-sniffer-browser.blockRedirects" // 缺省 off
+    static let prefCustomPlayer = "video-sniffer-browser.customPlayer" // 缺省 off
 
     // MARK: - 对外状态
 
@@ -36,6 +41,14 @@ final class BrowserViewModel: NSObject, ObservableObject {
     @Published var selectedEngine: SearchEngine = .bing
     @Published var downloadQualityHigh: Bool = true
     @Published var recordHistory: Bool = true
+    /// 桌面 UA 模式（false = 手机模式）。
+    @Published var desktopMode: Bool = false
+    /// 广告拦截（默认开，规则保守）。
+    @Published var adBlockEnabled: Bool = true
+    /// 自动跳转拦截（默认关）。
+    @Published var blockRedirects: Bool = false
+    /// 自定义播放器（默认关）。
+    @Published var customPlayerEnabled: Bool = false
     /// 首页自定义背景图（nil = 默认背景）。
     @Published var backgroundImage: UIImage?
 
@@ -83,6 +96,18 @@ final class BrowserViewModel: NSObject, ObservableObject {
         if let record = context.preferences.string(forKey: Self.prefRecordHistory) {
             recordHistory = record != "off"
         }
+        if let desktop = context.preferences.string(forKey: Self.prefDesktopMode) {
+            desktopMode = desktop == "on"
+        }
+        if let adBlock = context.preferences.string(forKey: Self.prefAdBlock) {
+            adBlockEnabled = adBlock != "off"
+        }
+        if let redirects = context.preferences.string(forKey: Self.prefBlockRedirects) {
+            blockRedirects = redirects == "on"
+        }
+        if let customPlayer = context.preferences.string(forKey: Self.prefCustomPlayer) {
+            customPlayerEnabled = customPlayer == "on"
+        }
         downloads.downloadQualityHigh = downloadQualityHigh
         downloads.exportPresetName = downloadQualityHigh
             ? AVAssetExportPresetHighestQuality
@@ -93,6 +118,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
 
         // 始终至少一个首页标签
         let tab = BrowserTab(owner: self, logger: context.logger)
+        configureTab(tab)
         tabs = [tab]
         selectedTabID = tab.id
     }
@@ -103,9 +129,28 @@ final class BrowserViewModel: NSObject, ObservableObject {
     @discardableResult
     func newTab() -> BrowserTab {
         let tab = BrowserTab(owner: self, logger: context.logger)
+        configureTab(tab)
         tabs.append(tab)
         selectedTabID = tab.id
         return tab
+    }
+
+    /// 新建一个无痕标签并切过去（非持久化存储、不记历史，关掉即丢弃数据）。
+    @discardableResult
+    func newIncognitoTab() -> BrowserTab {
+        let tab = BrowserTab(owner: self, logger: context.logger, isIncognito: true)
+        configureTab(tab)
+        tabs.append(tab)
+        selectedTabID = tab.id
+        return tab
+    }
+
+    /// 把当前开关状态推给一个标签（新建标签时调用；开关变化时逐个标签推）。
+    private func configureTab(_ tab: BrowserTab) {
+        tab.applyUserAgent(desktop: desktopMode)
+        tab.setAdBlocking(adBlockEnabled)
+        tab.setBlockRedirects(blockRedirects)
+        tab.setCustomPlayer(customPlayerEnabled)
     }
 
     /// 选中一个标签。
@@ -122,6 +167,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
         tabs.remove(at: index)
         if tabs.isEmpty {
             let fresh = BrowserTab(owner: self, logger: context.logger)
+            configureTab(fresh)
             tabs = [fresh]
             selectedTabID = fresh.id
         } else if wasSelected {
@@ -167,6 +213,47 @@ final class BrowserViewModel: NSObject, ObservableObject {
         context.preferences.set(record ? "on" : "off", forKey: Self.prefRecordHistory)
     }
 
+    /// 桌面/手机 UA 模式：推给全部标签，当前页立即刷新按新 UA 加载。
+    func setDesktopMode(_ desktop: Bool) {
+        guard desktop != desktopMode else { return }
+        desktopMode = desktop
+        context.preferences.set(desktop ? "on" : "off", forKey: Self.prefDesktopMode)
+        tabs.forEach { $0.applyUserAgent(desktop: desktop) }
+        reloadSelectedTabIfBrowsing()
+        context.logger.log("UA 模式改为\(desktop ? "桌面" : "手机")",
+                           level: .info, tag: "VideoSnifferBrowser")
+    }
+
+    /// 广告拦截开关：挂/摘全部标签的规则表，当前页刷新生效。
+    func setAdBlockEnabled(_ enabled: Bool) {
+        guard enabled != adBlockEnabled else { return }
+        adBlockEnabled = enabled
+        context.preferences.set(enabled ? "on" : "off", forKey: Self.prefAdBlock)
+        tabs.forEach { $0.setAdBlocking(enabled) }
+        reloadSelectedTabIfBrowsing()
+    }
+
+    /// 自动跳转拦截开关（默认关；启发式判断，见 BrowserTab 导航代理）。
+    func setBlockRedirects(_ enabled: Bool) {
+        guard enabled != blockRedirects else { return }
+        blockRedirects = enabled
+        context.preferences.set(enabled ? "on" : "off", forKey: Self.prefBlockRedirects)
+        tabs.forEach { $0.setBlockRedirects(enabled) }
+    }
+
+    /// 自定义播放器开关（默认关；当前页立即生效，不用刷新）。
+    func setCustomPlayerEnabled(_ enabled: Bool) {
+        guard enabled != customPlayerEnabled else { return }
+        customPlayerEnabled = enabled
+        context.preferences.set(enabled ? "on" : "off", forKey: Self.prefCustomPlayer)
+        tabs.forEach { $0.setCustomPlayer(enabled) }
+    }
+
+    private func reloadSelectedTabIfBrowsing() {
+        guard let tab = selectedTab, !tab.isShowingHome, tab.currentURL != nil else { return }
+        tab.reload()
+    }
+
     // MARK: - 收藏
 
     /// 收藏当前标签的页面；已收藏过返回 false。
@@ -178,6 +265,55 @@ final class BrowserViewModel: NSObject, ObservableObject {
               scheme == "http" || scheme == "https" else { return false }
         let title = tab.pageTitle.isEmpty ? (url.host ?? url.absoluteString) : tab.pageTitle
         return bookmarks.add(title: title, url: url)
+    }
+
+    /// 一键添加至主页的结果（菜单据此提示）。
+    enum AddToHomeResult {
+        case added
+        case alreadyExists
+        case full
+        case notBrowsing
+    }
+
+    /// 把当前页面加到首页常用网址（去重、上限 24，与手动添加同一套规则）。
+    func addCurrentPageToHome() -> AddToHomeResult {
+        guard let tab = selectedTab,
+              let url = tab.currentURL,
+              let scheme = url.scheme,
+              scheme == "http" || scheme == "https" else { return .notBrowsing }
+        if customLinks.contains(url: url) { return .alreadyExists }
+        let title = tab.pageTitle.isEmpty ? (url.host ?? url.absoluteString) : tab.pageTitle
+        return customLinks.add(name: title, url: url) ? .added : .full
+    }
+
+    /// 网页翻译：在新标签打开翻译服务处理后的当前页面（目标简体中文，
+    /// 源语言自动识别）。用百度网页翻译（国内可达；Google 翻译在国内
+    /// 一般打不开）。依赖该服务的可用性，页面打不开时新标签会直接报错。
+    /// 没有当前页面返回 false。
+    @discardableResult
+    func openTranslation() -> Bool {
+        guard let tab = selectedTab,
+              let url = tab.currentURL,
+              let scheme = url.scheme,
+              scheme == "http" || scheme == "https" else { return false }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "fanyi.baidu.com"
+        components.path = "/transpage"
+        components.queryItems = [
+            URLQueryItem(name: "query", value: url.absoluteString),
+            URLQueryItem(name: "source", value: "url"),
+            URLQueryItem(name: "ie", value: "utf8"),
+            URLQueryItem(name: "from", value: "auto"),
+            URLQueryItem(name: "to", value: "zh"),
+            URLQueryItem(name: "render", value: "1")
+        ]
+        guard let translated = components.url else { return false }
+        let translatedTab = newTab()
+        translatedTab.load(translated)
+        context.logger.log("打开网页翻译：\(url.absoluteString)",
+                           level: .info, tag: "VideoSnifferBrowser")
+        return true
     }
 
     // MARK: - 首页背景
@@ -202,6 +338,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
     func onActivate() {
         if tabs.isEmpty {
             let tab = BrowserTab(owner: self, logger: context.logger)
+            configureTab(tab)
             tabs = [tab]
             selectedTabID = tab.id
         }
