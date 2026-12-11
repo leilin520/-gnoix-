@@ -49,7 +49,7 @@ jobs:
       - name: Build framework (generic iOS device, unsigned)
         run: |
           xcodebuild -project VideoSnifferBrowser.xcodeproj \
-            -target VideoSnifferBrowser \
+            -scheme VideoSnifferBrowser \
             -sdk iphoneos \
             -configuration Release \
             -derivedDataPath DerivedData \
