@@ -17,6 +17,13 @@
 //    v1.2.0 改为手动下载：清单与分片都用带请求头的 URLSession 拉，AES-128 分片
 //    本地解密，合并后对本地文件转码（本地资产无网络问题）；转码失败则保留合并好的 .ts。
 //  - 失败原因以前只显示笼统文案；现在任务行显示真实错误，并有重试按钮。
+//  v1.2.1 的教训（转码失败只剩 .ts）：
+//  - 容器不能只看清单有没有 EXT-X-MAP：很多站直接发 fMP4 分片却不写它，
+//    按旧逻辑当 TS 拼，转码必然失败。现在按首个分片的字节判断容器
+//    （0x47 = TS，ftyp/moof = fMP4），fMP4 无初始化段时明确失败不硬转。
+//  - 解密后做魔数校验（TS 首字节 0x47）：IV/密钥错了立刻发现，不拼垃圾文件。
+//  - 转码前先预检（可播 + 有轨道），再依次试三个预设（用户预设 → Passthrough
+//    → 中等画质），失败带出底层 AVFoundation 错误的描述、code、domain。
 //
 //  注意：
 //  - AVURLAssetHTTPHeaderFieldsKey 在 SDK 里没有公开的 Swift 常量
@@ -72,6 +79,14 @@ enum DownloadError: LocalizedError {
     case encryptedUnreachable
     case unsupportedEncryption
     case decryptFailed
+    /// 分片数据异常（带具体原因）：解密后校验失败（首字节不对，IV/密钥很可能错了）、容器无法识别等。
+    case segmentInvalid(String)
+    /// 分片 MP4（fMP4）但既无 EXT-X-MAP 初始化段、首个分片也不含 moov：无法拼成合法 MP4。
+    case fmp4WithoutInit
+    /// 合并后的文件没有可播放的音视频轨道（带具体原因）。
+    case unplayableAsset(String)
+    /// 转码失败（带底层 AVFoundation 错误的描述、code、domain）。
+    case exportFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -84,6 +99,10 @@ enum DownloadError: LocalizedError {
         case .encryptedUnreachable: return "该视频已加密，无法下载"
         case .unsupportedEncryption: return "该视频的加密方式暂不支持下载"
         case .decryptFailed: return "视频分片解密失败"
+        case .segmentInvalid(let detail): return "分片数据异常：\(detail)"
+        case .fmp4WithoutInit: return "该视频为分片 MP4 且无初始化段，无法合并"
+        case .unplayableAsset(let detail): return detail
+        case .exportFailed(let detail): return detail
         }
     }
 }
@@ -137,7 +156,17 @@ struct HLSPlaylist {
                             throw DownloadError.badPlaylist
                         }
                         currentKeyURI = uri
-                        currentKeyIV = attrs["IV"].flatMap { dataFromHex($0) }
+                        // 清单给了 IV 就必须能解析（16 字节）：解析失败说明清单有问题，
+                        // 不能悄悄退回序号 IV——那样解密出来是垃圾数据，合并文件无法播放，
+                        // 最后只会在转码处报一句含糊的“无法播放”。
+                        if let ivString = attrs["IV"] {
+                            guard let iv = dataFromHex(ivString), iv.count == 16 else {
+                                throw DownloadError.badPlaylist
+                            }
+                            currentKeyIV = iv
+                        } else {
+                            currentKeyIV = nil
+                        }
                     default:
                         // SAMPLE-AES 等其它加密方式暂不支持：明说，不静默失败。
                         throw DownloadError.unsupportedEncryption
@@ -220,6 +249,40 @@ struct HLSPlaylist {
     }
 }
 
+/// 分片容器类型（按下载到的字节判断，不只看清单有没有 EXT-X-MAP——
+/// 现在很多站直接发 fMP4 分片却不写 EXT-X-MAP，按旧逻辑当 TS 拼，转码必然失败）。
+enum SegmentContainer {
+    case mpegTS
+    case fmp4
+    case unknown
+
+    /// 首字节 0x47（且长度够两包时第 189 字节也是 0x47）= MPEG-TS；
+    /// 第 5~8 字节是 ftyp/moof/styp/moov = 分片 MP4；其余 = 未知。
+    static func detect(_ data: Data) -> SegmentContainer {
+        if let first = data.first, first == 0x47 {
+            if data.count < 189 || data[188] == 0x47 {
+                return .mpegTS
+            }
+            return .unknown
+        }
+        if data.count >= 8 {
+            let boxType = data[4..<8]
+            if boxType.elementsEqual("ftyp".utf8) || boxType.elementsEqual("moof".utf8)
+                || boxType.elementsEqual("styp".utf8) || boxType.elementsEqual("moov".utf8) {
+                return .fmp4
+            }
+        }
+        return .unknown
+    }
+}
+
+/// 分片下载结果：容器类型（按首个分片字节判断）与首个分片是否自带 moov
+///（fMP4 无 EXT-X-MAP 时，只有首分片含 moov 才能直接拼成合法 MP4）。
+struct SegmentDownloadResult {
+    let container: SegmentContainer
+    let firstSegmentHasMoov: Bool
+}
+
 /// 下载管理器（全局单例：与界面/标签/模块的生命周期无关）。
 /// URLSession 回调跑在 .main 队列上；HLS 手动下载跑在 @MainActor Task 里，状态更新无需再切线程。
 final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDelegate {
@@ -274,7 +337,12 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     // MARK: - 入口
 
     /// 按类型分流：m3u8 走手动 HLS 下载，其余走直链下载。
+    /// 同一视频正在下载/转码时不再重复建任务（之前会并排出现两条相同任务）。
     func download(_ video: SniffedVideo, pageTitle: String?, referer: URL?, cookies: [HTTPCookie]) {
+        if tasks.contains(where: { $0.sourceURL == video.url && ($0.state == .downloading || $0.state == .converting) }) {
+            logger?.log("已在下载中，忽略重复下载：\(video.url.absoluteString)", level: .info, tag: "VideoSnifferBrowser")
+            return
+        }
         if video.kind.isHLS {
             downloadHLS(video, pageTitle: pageTitle, referer: referer, cookies: cookies)
         } else {
@@ -429,8 +497,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 // 2. 解析分片 + 加密信息。
                 let playlist = try HLSPlaylist.parse(mediaText, baseURL: mediaURL)
                 guard !playlist.segments.isEmpty else { throw DownloadError.emptyPlaylist }
-                // 3. 逐个下载分片（带 Referer/UA/Cookie），解密后按顺序拼进临时文件。
-                try await self.downloadSegments(playlist, headers: headers, tempURL: tempURL, taskID: taskID)
+                // 3. 逐个下载分片（带 Referer/UA/Cookie），解密后按顺序拼进临时文件；
+                //    同时按首个分片的字节判断容器（不只看清单有没有 EXT-X-MAP）。
+                let segResult = try await self.downloadSegments(playlist, headers: headers, tempURL: tempURL, taskID: taskID)
                 try Task.checkCancellation()
                 // 4a. fMP4（带 EXT-X-MAP）：init + 分片拼起来本身就是合法 fragmented MP4，直接落盘。
                 if playlist.hasInitSegment {
@@ -441,6 +510,24 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     self.updateTask(taskID) { $0.progress = 1; $0.state = .done; $0.fileURL = destMP4 }
                     self.logger?.log("HLS 下载完成（fMP4 直存）：\(destMP4.lastPathComponent)", level: .info, tag: "VideoSnifferBrowser")
                     return
+                }
+                // 4a2. fMP4 但无 EXT-X-MAP：只有首个分片自带 moov 才能直接拼成合法 MP4；
+                //      否则拼出来的文件没有 moov、播不了——明确失败，不喂给 TS 转码。
+                if segResult.container == .fmp4 {
+                    if segResult.firstSegmentHasMoov {
+                        if FileManager.default.fileExists(atPath: destMP4.path) {
+                            try FileManager.default.removeItem(at: destMP4)
+                        }
+                        try FileManager.default.moveItem(at: tempURL, to: destMP4)
+                        self.updateTask(taskID) { $0.progress = 1; $0.state = .done; $0.fileURL = destMP4 }
+                        self.logger?.log("HLS 下载完成（fMP4 首分片自带 moov，直存）：\(destMP4.lastPathComponent)", level: .info, tag: "VideoSnifferBrowser")
+                        return
+                    }
+                    throw DownloadError.fmp4WithoutInit
+                }
+                // 4a3. 容器未知：downloadSegments 里首分片校验已抛错，这里只是兜底。
+                guard segResult.container == .mpegTS else {
+                    throw DownloadError.segmentInvalid("分片容器无法识别")
                 }
                 // 4b. MPEG-TS：本地转码导出 MP4（本地文件，无网络头/Cookie 问题）。
                 self.updateTask(taskID) { $0.state = .converting }
@@ -514,13 +601,19 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
     /// 逐个下载分片（顺序下载，保证拼接顺序；带 Referer/UA/Cookie），
     /// 有 KEY 就解密，拼进临时文件。进度按分片数折到 0~0.9（留 0.1 给转码）。
-    private func downloadSegments(_ playlist: HLSPlaylist, headers: [String: String], tempURL: URL, taskID: UUID) async throws {
+    /// 返回容器信息（按首个分片字节判断）与首个分片是否自带 moov。
+    /// 解密后做魔数校验：TS 分片首字节必须是 0x47，fMP4 必须是合法 box——
+    /// 错了说明 IV/密钥不对或数据根本不是视频，立刻报明确错误，不拼出
+    /// 一个垃圾文件等转码时再含糊失败。
+    private func downloadSegments(_ playlist: HLSPlaylist, headers: [String: String], tempURL: URL, taskID: UUID) async throws -> SegmentDownloadResult {
         let fm = FileManager.default
         guard fm.createFile(atPath: tempURL.path, contents: nil) else { throw DownloadError.fileMoveFailed }
         let handle = try FileHandle(forWritingTo: tempURL)
         defer { try? handle.close() }
         var keyCache: [URL: Data] = [:]
         let total = playlist.segments.count
+        var detectedContainer: SegmentContainer?
+        var firstSegmentHasMoov = false
         // fMP4：先写初始化段（moov 在头，后面分片才能拼成合法文件）。
         if let initURL = playlist.initSegmentURL {
             let data = try await fetchSegmentData(url: initURL, headers: headers)
@@ -542,9 +635,28 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 }
                 data = plain
             }
+            // 首个分片定容器；TS 分片每片都校验同步字节（解密错了立刻发现）。
+            if index == 0 {
+                detectedContainer = SegmentContainer.detect(data)
+                if detectedContainer == .fmp4 {
+                    // 首个 fMP4 分片自带 moov 才能在没有 EXT-X-MAP 时直接拼成 MP4。
+                    firstSegmentHasMoov = data.range(of: Data("moov".utf8)) != nil
+                }
+                guard detectedContainer != .unknown else {
+                    throw DownloadError.segmentInvalid("首个分片解密后既不是 MPEG-TS（首字节 0x47）也不是分片 MP4（ftyp/moof），可能是 IV/密钥错误")
+                }
+            } else if detectedContainer == .mpegTS {
+                guard data.first == 0x47 else {
+                    throw DownloadError.segmentInvalid("第 \(index + 1) 个分片解密后首字节不是 0x47，可能是中途换 KEY 后 IV 不对")
+                }
+            }
             try handle.write(contentsOf: data)
             updateTask(taskID) { $0.progress = Double(index + 1) / Double(total) * 0.9 }
         }
+        return SegmentDownloadResult(
+            container: detectedContainer ?? .unknown,
+            firstSegmentHasMoov: firstSegmentHasMoov
+        )
     }
 
     /// 取一个分片/密钥的二进制内容（带头；非 200 按 HTTP 状态报错）。
@@ -568,34 +680,63 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     /// 本地 .ts 转 MP4（本地文件资产，不走网络，没有头/Cookie 问题）。
     /// 保留 AVURLAssetHTTPHeaderFieldsKey 字符串字面量（见文件头注释）：
     /// 远端导出路径已由手动下载取代，这里对本地文件不起作用，仅保留该修复不丢失。
+    /// v1.2.1：先预检（可播 + 有轨道），再依次试三个预设；失败时把底层
+    /// AVFoundation 错误（描述、code、domain）带出来，不再只报一句笼统的“无法播放”。
     private func exportLocalTS(_ tsURL: URL, to dest: URL, presetName: String, taskID: UUID) async throws {
         var options: [String: Any] = [:]
         options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": Self.userAgent]
         let asset = AVURLAsset(url: tsURL, options: options)
-        let playable = try await asset.load(.isPlayable)
-        guard playable else { throw DownloadError.notPlayable }
-        guard let exporter = AVAssetExportSession(asset: asset, presetName: presetName) else {
-            throw DownloadError.exportUnavailable
+        // 预检：资产必须可播且有轨道；否则导出一定失败，直接报真实原因。
+        let playable = (try? await asset.load(.isPlayable)) ?? false
+        let tracks = (try? await asset.load(.tracks)) ?? []
+        guard playable, !tracks.isEmpty else {
+            let detail = "合并后的文件没有可播放的音视频轨道（共 \(tracks.count) 条轨道）：可能分片解密错误（IV/密钥不对）或容器不是 MPEG-TS"
+            throw DownloadError.unplayableAsset(detail)
         }
-        exporter.outputURL = dest
-        exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = true
-
-        // 进度轮询：export() 是 async，进度只能轮询读取（0.9 起，留给分片下载的 0.9）。
-        let poll = Task {
-            while !Task.isCancelled {
-                let p = exporter.progress
-                await MainActor.run { self.updateTask(taskID) { $0.progress = 0.9 + 0.1 * Double(p) } }
-                try? await Task.sleep(nanoseconds: 200_000_000)
+        // 依次尝试：用户预设 → Passthrough（不重编码、只重封装，成功率最高）
+        // → 中等画质。每次新建 session（失败的 session 不可复用），并清掉上次的残留文件。
+        let presets = Array(NSOrderedSet(array: [
+            presetName,
+            AVAssetExportPresetPassthrough,
+            AVAssetExportPresetMediumQuality,
+        ]) as! [String])
+        var lastError: Error?
+        for (attempt, preset) in presets.enumerated() {
+            try Task.checkCancellation()
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try? FileManager.default.removeItem(at: dest)
             }
+            guard let exporter = AVAssetExportSession(asset: asset, presetName: preset) else {
+                lastError = DownloadError.exportUnavailable
+                continue
+            }
+            exporter.outputURL = dest
+            exporter.outputFileType = .mp4
+            exporter.shouldOptimizeForNetworkUse = true
+
+            // 进度轮询：export() 是 async，进度只能轮询读取（0.9 起，留给分片下载的 0.9）。
+            let base = 0.9 + 0.1 * Double(attempt) / Double(presets.count)
+            let span = 0.1 / Double(presets.count)
+            let poll = Task {
+                while !Task.isCancelled {
+                    let p = exporter.progress
+                    await MainActor.run { self.updateTask(taskID) { $0.progress = base + span * Double(p) } }
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
+            }
+            // export() 本身不抛错（Xcode 16.4 / iOS 18.5 SDK）：失败看下面的 status，
+            // 不需要 do/catch（写 try 会报 "no calls to throwing functions" 警告）。
+            await exporter.export()
+            poll.cancel()
+            if exporter.status == .completed {
+                return
+            }
+            lastError = exporter.error
+            logger?.log("MP4 转码第 \(attempt + 1) 次失败（\(preset)）：\(exporter.error?.localizedDescription ?? "未知错误")", level: .warn, tag: "VideoSnifferBrowser")
         }
-        // export() 本身不抛错（Xcode 16.4 / iOS 18.5 SDK）：失败看下面的 status，
-        // 不需要 do/catch（写 try 会报 "no calls to throwing functions" 警告）。
-        await exporter.export()
-        poll.cancel()
-        guard exporter.status == .completed else {
-            throw exporter.error ?? DownloadError.exportUnavailable
-        }
+        let underlying = lastError as NSError?
+        let detail = "MP4 转码失败（\(underlying?.localizedDescription ?? "未知错误")，code \(underlying?.code ?? -1)，\(underlying?.domain ?? "")）"
+        throw DownloadError.exportFailed(detail)
     }
 
     /// AES-128-CBC 解密一个分片（HLS 的 EXT-X-KEY；PKCS7 填充）。

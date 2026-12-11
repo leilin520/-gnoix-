@@ -2,14 +2,16 @@
 //  BrowserView.swift
 //  VideoSnifferBrowser
 //
-//  模块根视图（v1.2.0）：
-//    - 首页：大搜索栏（搜索引擎徽标 + 粘贴前往）+ 自定义常用网址 + 书签/历史/文件快捷入口，
-//      支持自定义背景图（全屏 + 遮罩）。
+//  模块根视图（v1.2.1）：
+//    - 首页：Via 风格极简——居中字标“嗅探浏览器” + 圆角全圆搜索栏
+//      （搜索引擎徽标 + 粘贴前往）+ 4 列常用网址瓷贴 + 书签/历史/文件快捷入口，
+//      默认纯系统底色；自定义背景图只盖一层很淡的罩子。
 //    - 浏览页：顶部导航条（返回 / 标签切换 / 标题胶囊 / 首页 / 标签数）+ WKWebView
 //      （长按视频可下载），嗅到视频时出现“发现 N 个视频”入口。
-//    - 底部工具栏（首页与浏览页共用）：标签数 / 菜单 / 刷新 / 设置。
+//    - 底部工具栏（首页与浏览页共用）：标签数 / 菜单 / 刷新 / 设置（细图标 + 细分隔线）。
 //    - 标签切换器、菜单、书签、历史、文件、嗅探列表、设置均以 Sheet 打开。
-//    - 文件页的下载任务失败时显示真实原因并可重试。
+//    - 文件页的下载任务失败时显示真实原因并可重试；点已下载文件就地播放，
+//      删文件要确认。
 //
 //  注意：
 //  - 搜索引擎徽标是文字徽章（字母/汉字 + 品牌色），不是官方 Logo 图（插件不带图片资源）。
@@ -21,6 +23,7 @@
 import SwiftUI
 import Foundation
 import UIKit
+import AVKit
 
 // MARK: - Sheet 种类
 
@@ -98,7 +101,9 @@ struct TabContentView: View {
 
     var body: some View {
         ZStack {
-            // 首页自定义背景：全屏铺满 + 遮罩（只在首页且设了背景时出现）。
+            // 首页自定义背景：全屏铺满 + 很轻的罩子（只在首页且设了背景时出现）。
+            // Via 风格是轻、干净：没设背景就是纯系统底色，不加任何罩子；设了背景
+            // 也只盖一层很淡的白（浅色模式）/黑（深色模式），让搜索栏和瓷贴可读即可。
             if tab.isShowingHome, let bg = viewModel.backgroundImage {
                 GeometryReader { geo in
                     Image(uiImage: bg)
@@ -108,7 +113,8 @@ struct TabContentView: View {
                         .clipped()
                 }
                 .ignoresSafeArea()
-                Color.black.opacity(colorScheme == .dark ? 0.35 : 0.15)
+                Color(colorScheme == .dark ? .black : .white)
+                    .opacity(colorScheme == .dark ? 0.45 : 0.55)
                     .ignoresSafeArea()
             }
 
@@ -137,27 +143,33 @@ struct HomePageView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                searchBar
-                    .padding(.horizontal, 20)
-                    .padding(.top, 24)
+                // Via 风格字标：居中、轻字重、上方留白大；用自己的名字，不抄 Via 的 Logo。
+                Text("嗅探浏览器")
+                    .font(.system(size: 28, weight: .light))
+                    .foregroundColor(.primary)
+                    .padding(.top, 56)
 
-                CustomLinksSectionView(viewModel: viewModel, customLinks: viewModel.customLinks, openSheet: openSheet)
-                    .padding(.horizontal, 20)
+                searchBar
+                    .padding(.horizontal, 24)
                     .padding(.top, 28)
 
-                shortcutsRow
+                CustomLinksSectionView(viewModel: viewModel, customLinks: viewModel.customLinks, openSheet: openSheet)
+                    .padding(.horizontal, 24)
                     .padding(.top, 32)
+
+                shortcutsRow
+                    .padding(.top, 36)
                     .padding(.bottom, 24)
             }
         }
     }
 
-    // MARK: 大搜索栏
+    // MARK: 大搜索栏（Via 风格：圆角全圆、白色填充、细边框 + 很淡的阴影）
 
     private var searchBar: some View {
         HStack(spacing: 10) {
             engineLogoMenu
-            TextField("输入关键字或网址", text: $inputText)
+            TextField("搜索或输入网址", text: $inputText)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
                 .keyboardType(.webSearch)
@@ -165,19 +177,20 @@ struct HomePageView: View {
                 .onSubmit { submitSearch() }
             Button(action: pasteAndGo) {
                 Image(systemName: "viewfinder")
-                    .font(.title3)
+                    .font(.body)
                     .foregroundColor(.secondary)
             }
             .accessibilityLabel("粘贴并前往")
         }
         .padding(.horizontal, 14)
-        .frame(height: 52)
+        .frame(height: 50)
         .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.6), lineWidth: 1.5))
+        .clipShape(RoundedRectangle(cornerRadius: 25))
+        .overlay(RoundedRectangle(cornerRadius: 25).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.06), radius: 6, x: 0, y: 2)
     }
 
-    /// 搜索引擎徽标（文字徽章）+ 切换菜单。徽标是字母/汉字 + 品牌色，不是官方 Logo 图。
+    /// 搜索引擎徽标（文字徽章）+ 切换菜单。徽标是字母/汉字 + 品牌色浅底，不是官方 Logo 图。
     private var engineLogoMenu: some View {
         Menu {
             ForEach(SearchEngine.allCases) { engine in
@@ -196,11 +209,11 @@ struct HomePageView: View {
     private func engineBadge(for engine: SearchEngine) -> some View {
         let (letter, color) = Self.badgeStyle(for: engine)
         return Text(letter)
-            .font(.subheadline.bold())
-            .foregroundColor(.white)
-            .frame(width: 32, height: 32)
-            .background(color)
-            .clipShape(Circle())
+            .font(.footnote.bold())
+            .foregroundColor(color)
+            .frame(width: 30, height: 30)
+            .background(color.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     /// 各搜索引擎的徽章文字与品牌色。
@@ -229,36 +242,36 @@ struct HomePageView: View {
         tab.goToInput(text)
     }
 
-    // MARK: 书签 / 历史 / 文件 快捷入口
+    // MARK: 书签 / 历史 / 文件 快捷入口（Via 风格：小圆、浅底、细图标、小字）
 
     private var shortcutsRow: some View {
         HStack(spacing: 0) {
-            shortcutButton(title: "书签", systemImage: "book.fill", circleColor: .blue, iconColor: .white) {
+            shortcutButton(title: "书签", systemImage: "book") {
                 openSheet(.bookmarks)
             }
             Spacer()
-            shortcutButton(title: "历史", systemImage: "clock.fill", circleColor: Color(.systemGray5), iconColor: .primary) {
+            shortcutButton(title: "历史", systemImage: "clock") {
                 openSheet(.history)
             }
             Spacer()
-            shortcutButton(title: "文件", systemImage: "arrow.down.to.line", circleColor: .blue, iconColor: .white) {
+            shortcutButton(title: "文件", systemImage: "arrow.down.to.line") {
                 openSheet(.files)
             }
         }
-        .padding(.horizontal, 48)
+        .padding(.horizontal, 56)
     }
 
-    private func shortcutButton(title: String, systemImage: String, circleColor: Color, iconColor: Color, action: @escaping () -> Void) -> some View {
+    private func shortcutButton(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 Image(systemName: systemImage)
-                    .font(.title2)
-                    .foregroundColor(iconColor)
-                    .frame(width: 56, height: 56)
-                    .background(circleColor)
+                    .font(.body)
+                    .foregroundColor(.primary)
+                    .frame(width: 44, height: 44)
+                    .background(Color(.systemGray6))
                     .clipShape(Circle())
                 Text(title)
-                    .font(.subheadline)
+                    .font(.caption)
                     .foregroundColor(.primary)
             }
         }
@@ -278,16 +291,12 @@ struct CustomLinksSectionView: View {
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("常用网址")
-                .font(.subheadline.bold())
-                .foregroundColor(.secondary)
-            LazyVGrid(columns: columns, spacing: 16) {
-                ForEach(customLinks.items) { link in
-                    customLinkTile(link)
-                }
-                addTile
+        // Via 风格：不设小标题，直接 4 列瓷贴网格（轻、扁平、无重色块）。
+        LazyVGrid(columns: columns, spacing: 16) {
+            ForEach(customLinks.items) { link in
+                customLinkTile(link)
             }
+            addTile
         }
         .confirmationDialog("删除这个快捷方式？", isPresented: $showDeleteConfirm, presenting: linkToDelete) { link in
             Button("删除", role: .destructive) { viewModel.customLinks.remove(link) }
@@ -297,16 +306,16 @@ struct CustomLinksSectionView: View {
         }
     }
 
-    /// 快捷方式瓷贴：通用地球图标 + 名字（不联网取 favicon）。
+    /// 快捷方式瓷贴：浅底小圆角方块 + 细线地球图标 + 小字名字（不联网取 favicon）。
     /// 点按在新标签页打开；长按删除（弹确认）。
     private func customLinkTile(_ link: CustomLink) -> some View {
         VStack(spacing: 6) {
             Image(systemName: "globe")
-                .font(.title2)
-                .foregroundColor(.white)
-                .frame(width: 52, height: 52)
-                .background(Color.blue)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .font(.title3)
+                .foregroundColor(.secondary)
+                .frame(width: 48, height: 48)
+                .background(Color(.systemGray6))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
             Text(link.name)
                 .font(.caption)
                 .lineLimit(1)
@@ -323,10 +332,10 @@ struct CustomLinksSectionView: View {
     private var addTile: some View {
         VStack(spacing: 6) {
             Image(systemName: "plus")
-                .font(.title2)
+                .font(.title3)
                 .foregroundColor(.secondary)
-                .frame(width: 52, height: 52)
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.secondary.opacity(0.5), lineWidth: 1.5))
+                .frame(width: 48, height: 48)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.35), lineWidth: 1))
             Text("添加")
                 .font(.caption)
                 .foregroundColor(.secondary)
@@ -516,33 +525,40 @@ struct BottomToolbarView: View {
     @ObservedObject var tab: BrowserTab
     let openSheet: (BrowserSheet) -> Void
 
+    // Via 风格底部栏：轻、细图标、无重填充；顶部一条细分隔线，底色就是系统底色。
     var body: some View {
-        HStack {
-            TabCountButton(count: viewModel.tabs.count) { openSheet(.tabs) }
-            Spacer()
-            Button(action: { openSheet(.menu) }) {
-                Image(systemName: "list.bullet")
-                    .font(.title2)
+        VStack(spacing: 0) {
+            Divider()
+            HStack {
+                TabCountButton(count: viewModel.tabs.count) { openSheet(.tabs) }
+                Spacer()
+                Button(action: { openSheet(.menu) }) {
+                    Image(systemName: "list.bullet")
+                        .font(.title3)
+                        .foregroundColor(.primary)
+                }
+                Spacer()
+                Button(action: { tab.reload() }) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.title3)
+                        .foregroundColor(.primary)
+                }
+                .disabled(tab.isShowingHome)
+                Spacer()
+                Button(action: { openSheet(.settings) }) {
+                    Image(systemName: "person")
+                        .font(.title3)
+                        .foregroundColor(.primary)
+                }
             }
-            Spacer()
-            Button(action: { tab.reload() }) {
-                Image(systemName: "arrow.clockwise")
-                    .font(.title2)
-            }
-            .disabled(tab.isShowingHome)
-            Spacer()
-            Button(action: { openSheet(.settings) }) {
-                Image(systemName: "person")
-                    .font(.title2)
-            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 10)
+            .background(Color(.systemBackground))
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
     }
 }
 
-/// 标签数按钮：圆角方框里显示打开的标签数。
+/// 标签数按钮：小圆角方框里显示打开的标签数（细边框）。
 struct TabCountButton: View {
     let count: Int
     let action: () -> Void
@@ -550,9 +566,10 @@ struct TabCountButton: View {
     var body: some View {
         Button(action: action) {
             Text("\(count)")
-                .font(.subheadline.bold())
-                .frame(width: 30, height: 30)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.6), lineWidth: 1.5))
+                .font(.footnote.bold())
+                .foregroundColor(.primary)
+                .frame(width: 26, height: 26)
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.4), lineWidth: 1))
         }
     }
 }
@@ -823,6 +840,14 @@ struct FilesView: View {
     @ObservedObject var downloads: DownloadManager
 
     @State private var files: [DownloadedFile] = []
+    /// 正在播放的文件（点一行就播，不会删）；非视频文件走分享单。
+    @State private var playingFile: DownloadedFile?
+    @State private var shareFile: DownloadedFile?
+    /// 待删除的文件：点垃圾桶只弹确认，确认后才删。
+    @State private var filePendingDelete: DownloadedFile?
+
+    /// 可直接播放的扩展名（AVPlayer 能播 .ts 和 .mp4）。
+    private static let playableExtensions: Set<String> = ["mp4", "ts", "mov", "m4v"]
 
     var body: some View {
         NavigationStack {
@@ -845,10 +870,11 @@ struct FilesView: View {
                             .foregroundColor(.secondary)
                     } else {
                         ForEach(files) { file in
-                            DownloadedFileRow(file: file) {
-                                downloads.deleteFile(file)
-                                reloadFiles()
-                            }
+                            DownloadedFileRow(
+                                file: file,
+                                onPlay: { play(file) },
+                                onDeleteTap: { filePendingDelete = file }
+                            )
                         }
                     }
                 }
@@ -857,11 +883,37 @@ struct FilesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { reloadFiles() }
             .onChange(of: downloads.tasks.count) { _ in reloadFiles() }
+            .sheet(item: $playingFile) { file in
+                VideoPlayerSheet(file: file)
+            }
+            .sheet(item: $shareFile) { file in
+                ShareSheet(items: [file.url])
+            }
+            .alert(item: $filePendingDelete) { file in
+                Alert(
+                    title: Text("删除此文件？"),
+                    message: Text(file.name),
+                    primaryButton: .destructive(Text("删除")) {
+                        downloads.deleteFile(file)
+                        reloadFiles()
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            }
         }
     }
 
     private func reloadFiles() {
         files = downloads.downloadedFiles()
+    }
+
+    /// 点已下载的文件：视频就地播放；其它文件走系统分享单。绝不删除。
+    private func play(_ file: DownloadedFile) {
+        if Self.playableExtensions.contains(file.url.pathExtension.lowercased()) {
+            playingFile = file
+        } else {
+            shareFile = file
+        }
     }
 }
 
@@ -921,30 +973,94 @@ struct DownloadTaskRow: View {
     }
 }
 
+/// 已下载文件的一行：点名字区域播放（视频就地播，.ts 也能播），
+/// 点垃圾桶只弹删除确认（确认后才删），分享按钮不变。
+/// 三个按钮各用 .borderless/.plain，保证在 List 里各自能点、不互相吞手势。
 struct DownloadedFileRow: View {
     let file: DownloadedFile
-    let onDelete: () -> Void
+    let onPlay: () -> Void
+    let onDeleteTap: () -> Void
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(file.name)
-                    .font(.subheadline)
-                    .lineLimit(1)
-                Text("\(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)) · \(file.modifiedAt, style: .date)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+        HStack(spacing: 12) {
+            Button(action: onPlay) {
+                HStack(spacing: 10) {
+                    Image(systemName: "play.circle")
+                        .font(.title3)
+                        .foregroundColor(.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(file.name)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Text("\(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)) · \(file.modifiedAt, style: .date)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
             }
+            .buttonStyle(.plain)
             Spacer()
             ShareLink(item: file.url) {
                 Image(systemName: "square.and.arrow.up")
             }
-            Button(role: .destructive, action: onDelete) {
+            .buttonStyle(.borderless)
+            Button(role: .destructive, action: onDeleteTap) {
                 Image(systemName: "trash")
             }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("删除 \(file.name)")
         }
         .padding(.vertical, 2)
     }
+}
+
+/// 已下载视频的播放页（AVPlayer，可直接播 .mp4 与 .ts）。
+struct VideoPlayerSheet: View {
+    let file: DownloadedFile
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if let player {
+                    VideoPlayer(player: player)
+                        .ignoresSafeArea()
+                } else {
+                    ProgressView()
+                        .tint(.white)
+                }
+            }
+            .navigationTitle(file.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onAppear {
+                let p = AVPlayer(url: file.url)
+                player = p
+                p.play()
+            }
+            .onDisappear {
+                player?.pause()
+                player = nil
+            }
+        }
+    }
+}
+
+/// 系统分享单（非视频文件点开时用）。
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 // MARK: - 嗅探列表
