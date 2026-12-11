@@ -147,12 +147,8 @@ struct WebViewContainer: UIViewRepresentable {
                root.presentedViewController != nil {
                 return
             }
-            if tab.webView.canGoBack {
-                tab.goBack()
-            } else {
-                // 已在第一页：回主页（页面保留在后台，与底部主页按钮一致）。
-                tab.goHome()
-            }
+            // 回上一页；已在第一页回主页（与顶栏返回箭头同一语义）。
+            tab.goBackOrHome()
         }
 
         // MARK: - 长按下载

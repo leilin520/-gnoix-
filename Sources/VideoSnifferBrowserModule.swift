@@ -17,11 +17,13 @@ public final class VideoSnifferBrowserModule: GnoixModule {
         title: "嗅探浏览器",
         iconSystemName: "globe",
         order: 100,
-        version: "1.2.2"
+        version: "1.3.0"
     )
 
-    /// 下载视频需要写较大缓存，向宿主声明该能力。
-    public static var capabilities: Set<GnoixCapability> = [.largeCache]
+    /// 下载视频需要写较大缓存；画中画/后台播放需要后台音频。
+    /// 两项都向宿主声明，是否授予由宿主决定（画中画小窗本身不依赖它，
+    /// 但切后台后能否继续出声取决于宿主授予与宿主音频会话）。
+    public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
     /// 浏览器状态机；首次创建根视图时构造，此后复用（切 Tab 不丢浏览状态）。
     private var viewModel: BrowserViewModel?

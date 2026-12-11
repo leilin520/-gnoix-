@@ -2,16 +2,18 @@
 //  BrowserView.swift
 //  VideoSnifferBrowser
 //
-//  模块根视图（v1.2.2）：
+//  模块根视图（v1.3.0）：
 //    - 首页：Via 风格极简——居中字标“嗅探浏览器” + 圆角全圆搜索栏
 //      （搜索引擎徽标 + 粘贴前往）+ 4 列常用网址瓷贴 + 书签/历史/文件快捷入口，
 //      默认纯系统底色；自定义背景图只盖一层很淡的罩子。
 //    - 浏览页：顶部导航条只留 返回 / 网址胶囊 / 刷新（v1.2.2 按用户标注调整，
 //      原来的标签切换格子、首页、标签数从顶栏去掉）+ WKWebView（长按视频可下载，
-//      左缘右滑回上一页、已在第一页再右滑回主页），嗅到视频时出现“发现 N 个视频”入口。
+//      左缘右滑回上一页、已在第一页再右滑回主页；v1.3.0 返回箭头同语义），
+//      嗅到视频时出现“发现 N 个视频”入口。菜单里可把网页视频切到画中画。
 //    - 底部工具栏（首页与浏览页共用）：标签数 / 主页 / 菜单 / 设置（细图标 + 细分隔线）。
 //      主页占原菜单位、菜单占原刷新位，刷新移到顶栏右侧。
 //    - 标签切换器、菜单、书签、历史、文件、嗅探列表、设置均以 Sheet 打开。
+//      书签页右上角可导出/导入备份（书签 + 历史 + 常用网址一个 JSON）。
 //    - 文件页的下载任务失败时显示真实原因并可重试；点已下载文件就地播放，
 //      删文件要确认。
 //
@@ -25,6 +27,7 @@ import SwiftUI
 import Foundation
 import UIKit
 import AVKit
+import UniformTypeIdentifiers
 
 // MARK: - Sheet 种类
 
@@ -74,11 +77,19 @@ struct BrowserView: View {
                 MenuSheetView(viewModel: viewModel, tab: tab, sniffer: tab.sniffer)
             }
         case .settings:
-            SettingsView(context: viewModel.context, viewModel: viewModel)
+            // 书签/历史/设置自身不带 NavigationStack（从菜单 push 时共用菜单的栈），
+            // 从首页/底栏以 Sheet 打开时在这里补一层，否则标题与工具栏按钮不显示。
+            NavigationStack {
+                SettingsView(context: viewModel.context, viewModel: viewModel)
+            }
         case .bookmarks:
-            BookmarksView(viewModel: viewModel, bookmarks: viewModel.bookmarks)
+            NavigationStack {
+                BookmarksView(viewModel: viewModel, bookmarks: viewModel.bookmarks)
+            }
         case .history:
-            HistoryView(viewModel: viewModel, history: viewModel.history)
+            NavigationStack {
+                HistoryView(viewModel: viewModel, history: viewModel.history)
+            }
         case .files:
             FilesView(downloads: viewModel.downloads)
         case .sniffer:
@@ -444,11 +455,12 @@ struct BrowsingPageView: View {
 
     private var navBar: some View {
         HStack(spacing: 12) {
-            Button(action: { tab.goBack() }) {
+            // v1.3.0：返回箭头在第一页也可点——回退到从主页打开的第一个页面时
+            // 再点就直接回主页（与左缘右滑同一语义），所以不再 disabled。
+            Button(action: { tab.goBackOrHome() }) {
                 Image(systemName: "chevron.left")
                     .font(.title3)
             }
-            .disabled(!tab.canGoBack)
             .accessibilityLabel("返回")
 
             if isEditingAddress {
@@ -683,6 +695,8 @@ struct MenuSheetView: View {
     @ObservedObject var sniffer: SnifferStore
 
     @Environment(\.dismiss) private var dismiss
+    /// 画中画失败/无视频时的提示文案。
+    @State private var pipMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -698,6 +712,10 @@ struct MenuSheetView: View {
                         )
                     }
                     .disabled(!canBookmark)
+                    Button(action: enterPictureInPicture) {
+                        Label("画中画播放", systemImage: "pip.enter")
+                    }
+                    .disabled(tab.isShowingHome || tab.currentURL == nil)
                     NavigationLink(destination: SnifferPanelView(tab: tab, sniffer: sniffer)) {
                         Label("嗅探到的视频（\(sniffer.videos.count)）", systemImage: "video.badge.plus")
                     }
@@ -721,6 +739,30 @@ struct MenuSheetView: View {
             }
             .navigationTitle("菜单")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("画中画", isPresented: Binding(
+                get: { pipMessage != nil },
+                set: { if !$0 { pipMessage = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(pipMessage ?? "")
+            }
+        }
+    }
+
+    /// 画中画：成功就关菜单（小窗浮在应用上）；没视频/不支持则留在菜单里提示。
+    private func enterPictureInPicture() {
+        tab.enterPictureInPicture { result in
+            switch result {
+            case .started:
+                dismiss()
+            case .noVideo:
+                pipMessage = "当前页面没有找到视频。"
+            case .unsupported:
+                pipMessage = "当前页面的视频不支持画中画。"
+            case .failed(let detail):
+                pipMessage = "画中画启动失败：\(detail)"
+            }
         }
     }
 
@@ -742,33 +784,75 @@ struct BookmarksView: View {
     @ObservedObject var bookmarks: BookmarksStore
     @Environment(\.dismiss) private var dismiss
 
+    /// 待分享的备份文件（导出后经系统分享单保存/发送）。
+    @State private var exportItem: BackupShareItem?
+    @State private var showImporter = false
+    /// 备份导入/导出结果提示。
+    @State private var backupMessage: String?
+
     var body: some View {
         List {
-            if bookmarks.items.isEmpty {
-                Text("还没有收藏。打开一个页面，在菜单里点“收藏当前页面”即可收藏。")
-                    .foregroundColor(.secondary)
-            } else {
-                ForEach(bookmarks.items) { bookmark in
-                    Button(action: {
-                        viewModel.openURLInSelectedTab(bookmark.url)
-                        dismiss()
-                    }) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(bookmark.title)
-                                .font(.subheadline)
-                                .lineLimit(1)
-                            Text(bookmark.url.absoluteString)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
+            Section {
+                if bookmarks.items.isEmpty {
+                    Text("还没有收藏。打开一个页面，在菜单里点“收藏当前页面”即可收藏。")
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(bookmarks.items) { bookmark in
+                        Button(action: {
+                            viewModel.openURLInSelectedTab(bookmark.url)
+                            dismiss()
+                        }) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(bookmark.title)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                Text(bookmark.url.absoluteString)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
+                    .onDelete(perform: delete)
                 }
-                .onDelete(perform: delete)
+            } footer: {
+                Text("备份包含书签、历史记录和常用网址，导出为一个 JSON 文件；导入时按地址合并去重（历史保留最近一次访问）。")
             }
         }
         .navigationTitle("书签")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Menu {
+                    Button(action: exportBackup) {
+                        Label("导出备份", systemImage: "square.and.arrow.up")
+                    }
+                    Button(action: { showImporter = true }) {
+                        Label("导入备份", systemImage: "square.and.arrow.down")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityLabel("备份")
+            }
+        }
+        .sheet(item: $exportItem) { item in
+            ShareSheet(items: [item.url])
+        }
+        .fileImporter(
+            isPresented: $showImporter,
+            allowedContentTypes: [.json, .plainText]
+        ) { result in
+            handleImport(result)
+        }
+        .alert("备份", isPresented: Binding(
+            get: { backupMessage != nil },
+            set: { if !$0 { backupMessage = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(backupMessage ?? "")
+        }
     }
 
     private func delete(at offsets: IndexSet) {
@@ -776,6 +860,63 @@ struct BookmarksView: View {
             bookmarks.remove(bookmarks.items[index])
         }
     }
+
+    // MARK: 备份导出/导入（书签 + 历史 + 常用网址）
+
+    private func exportBackup() {
+        let backup = BrowserBackupCodec.makeBackup(
+            bookmarks: viewModel.bookmarks,
+            history: viewModel.history,
+            customLinks: viewModel.customLinks
+        )
+        do {
+            let data = try BrowserBackupCodec.encode(backup)
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("嗅探浏览器备份-\(formatter.string(from: Date())).json")
+            try data.write(to: url, options: [.atomic])
+            exportItem = BackupShareItem(url: url)
+        } catch {
+            backupMessage = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func handleImport(_ result: Result<URL, Error>) {
+        switch result {
+        case .failure(let error):
+            // 用户取消选择不算失败，不打扰。
+            if (error as NSError).code != NSUserCancelledError {
+                backupMessage = "导入失败：\(error.localizedDescription)"
+            }
+        case .success(let url):
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessing { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let data = try Data(contentsOf: url)
+                let backup = try BrowserBackupCodec.decode(data)
+                let bookmarkResult = viewModel.bookmarks.merge(backup.bookmarks)
+                let historyResult = viewModel.history.merge(backup.history)
+                let linkResult = viewModel.customLinks.merge(backup.customLinks)
+                backupMessage = """
+                导入完成：
+                书签新增 \(bookmarkResult.added) 条，跳过 \(bookmarkResult.skipped) 条；
+                历史新增 \(historyResult.added) 条，跳过 \(historyResult.skipped) 条；
+                常用网址新增 \(linkResult.added) 条，跳过 \(linkResult.skipped) 条。
+                """
+            } catch {
+                backupMessage = "导入失败：文件无法识别，请选择本应用导出的备份 JSON。"
+            }
+        }
+    }
+}
+
+/// 待分享的备份文件（sheet item 需要 Identifiable）。
+private struct BackupShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
 }
 
 // MARK: - 历史
@@ -881,7 +1022,9 @@ struct FilesView: View {
             .navigationTitle("文件")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { reloadFiles() }
-            .onChange(of: downloads.tasks.count) { _ in reloadFiles() }
+            // v1.3.0 修：以前只在任务“数量”变化时刷新列表，盯着文件页等下载
+            // 完成（数量不变、状态变 done）时“已下载”一直是空的。改按状态刷新。
+            .onChange(of: downloads.tasks.map { $0.state }) { _ in reloadFiles() }
             .sheet(item: $playingFile) { file in
                 VideoPlayerSheet(file: file)
             }

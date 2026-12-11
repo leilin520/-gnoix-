@@ -62,6 +62,10 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     lazy var webView: WKWebView = {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
+        // v1.3.0：允许网页视频画中画（菜单里“画中画播放”注入 JS 触发）。
+        // 能否在后台持续播放还取决于宿主是否授予 backgroundAudio 能力
+        // 与宿主的音频会话，插件这边只能把开关打开。
+        config.allowsPictureInPictureMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
 
         let controller = WKUserContentController()
@@ -106,6 +110,16 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     func goBack() { webView.goBack() }
     func goForward() { webView.goForward() }
     func reload() { webView.reload() }
+
+    /// 回退一页；已在从主页打开的第一个页面（无后退历史）时直接回主页。
+    /// 顶栏返回箭头与左缘右滑共用（v1.3.0：返回箭头在第一页也可点，语义同右滑）。
+    func goBackOrHome() {
+        if webView.canGoBack {
+            webView.goBack()
+        } else {
+            goHome()
+        }
+    }
 
     /// 回到首页（显示首页界面；已加载的页面保留在后台，再导航会复用同一个 WebView）。
     func goHome() {
@@ -242,6 +256,90 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
             sniffer.add(video)
         }
     }
+
+    // MARK: - 画中画（v1.3.0）
+
+    enum PictureInPictureResult {
+        case started
+        case noVideo
+        case unsupported
+        case failed(String)
+    }
+
+    /// 把当前页面的视频切到画中画：注入 JS 找正在播的 <video>（没有就找
+    /// 第一个有源的，含同源 iframe 里的），优先 webkitSetPresentationMode，
+    /// 其次 requestPictureInPicture。结果经 completion 回报，调用方负责提示。
+    func enterPictureInPicture(completion: @escaping (PictureInPictureResult) -> Void) {
+        webView.evaluateJavaScript(Self.pictureInPictureScript) { [weak self] result, error in
+            if let error {
+                self?.logger.log("画中画注入失败：\(error.localizedDescription)",
+                                 level: .warn, tag: "VideoSnifferBrowser")
+                completion(.failed(error.localizedDescription))
+                return
+            }
+            switch result as? String {
+            case "ok":
+                completion(.started)
+            case "none":
+                completion(.noVideo)
+            case "unsupported":
+                completion(.unsupported)
+            case let other?:
+                completion(.failed(other))
+            case nil:
+                completion(.failed("页面没有响应"))
+            }
+        }
+    }
+
+    private static let pictureInPictureScript = """
+    (function(){
+      function collect(doc, out){
+        try {
+          var vs = doc.querySelectorAll('video');
+          for (var i = 0; i < vs.length; i++) out.push(vs[i]);
+          var frames = doc.querySelectorAll('iframe');
+          for (var j = 0; j < frames.length; j++) {
+            try {
+              if (frames[j].contentDocument) collect(frames[j].contentDocument, out);
+            } catch (e) {}
+          }
+        } catch (e) {}
+      }
+      var videos = [];
+      collect(document, videos);
+      if (!videos.length) return 'none';
+      var v = null;
+      for (var i = 0; i < videos.length; i++) {
+        if (!videos[i].paused && videos[i].readyState > 0) { v = videos[i]; break; }
+      }
+      if (!v) {
+        for (var i = 0; i < videos.length; i++) {
+          if (videos[i].currentSrc || videos[i].src) { v = videos[i]; break; }
+        }
+      }
+      if (!v) v = videos[0];
+      try {
+        if (v.webkitSupportsPresentationMode &&
+            v.webkitSupportsPresentationMode('picture-in-picture')) {
+          if (v.paused) {
+            var p = v.play();
+            if (p && p.catch) p.catch(function(){});
+          }
+          v.webkitSetPresentationMode('picture-in-picture');
+          return 'ok';
+        }
+        if (document.pictureInPictureEnabled && v.requestPictureInPicture) {
+          var p2 = v.requestPictureInPicture();
+          if (p2 && p2.catch) p2.catch(function(){});
+          return 'ok';
+        }
+        return 'unsupported';
+      } catch (e) {
+        return 'error:' + (e && e.message ? e.message : e);
+      }
+    })()
+    """
 
     // MARK: - 下载入口（带 Cookie）
 

@@ -30,6 +30,16 @@
 //    临时文件改叫 .ts 并放进 Downloads/tmp/ 子目录（不进“已下载”列表），
 //    转码时再补一个 video/mp2t 的 MIME 提示（iOS 17+）。
 //    存下来的 .ts 本身一直是好的——它被改名后就能播，问题只出在临时文件名。
+//  v1.3.0 的教训（改名 + MIME 提示后转码仍失败）：
+//  - 失败备注带出了文件头：47 40 11 10 00 42 F0 25 ... "FFmpeg"，是合法的
+//    FFmpeg 封装 MPEG-TS（首包 DVB SDT），解密与容器都没问题；AVFoundation
+//    就是不解析这种裸拼接的 MPEG-TS（AVURLAsset 给 0 条轨道）。三条导出路
+//    （远端/本地 .tmp/本地 .ts+MIME）全灭，TS 转 MP4 改走 TSRemuxer 自己
+//    解复用 + 重封装（不重编码）；AVAssetExportSession 只留作最后兜底。
+//  - 同一截图里任务已完成、备注说已保存 TS，但“已下载”列表是空的：
+//    兜底 move 用 try? 吞了失败还照样报成功；且文件页只在任务数变化时刷新
+//    列表，盯着文件页等下载完成时列表不会更新。两处都修了（move 失败试
+//    copy 并校验文件存在，失败如实报错；列表按任务状态变化刷新）。
 //
 //  注意：
 //  - AVURLAssetHTTPHeaderFieldsKey 在 SDK 里没有公开的 Swift 常量
@@ -44,7 +54,7 @@ import GnoixPluginKit
 
 /// 一条下载任务
 struct DownloadTask: Identifiable {
-    enum State {
+    enum State: Equatable {
         case downloading   // 直链下载中 / HLS 分片下载中
         case converting    // HLS 本地转码导出中
         case done
@@ -548,25 +558,36 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 guard segResult.container == .mpegTS else {
                     throw DownloadError.segmentInvalid("分片容器无法识别")
                 }
-                // 4b. MPEG-TS：本地转码导出 MP4（本地文件，无网络头/Cookie 问题）。
+                // 4b. MPEG-TS：本地重封装为 MP4（TSRemuxer 解复用 + 写 MP4 盒子，
+                //     不重编码；AVAssetExportSession 解析不了这种裸 TS，只作兜底）。
                 self.updateTask(taskID) { $0.state = .converting }
                 do {
-                    try await self.exportLocalTS(tempURL, to: destMP4, presetName: presetName, taskID: taskID)
+                    try await self.convertTS(tempURL, to: destMP4, presetName: presetName, taskID: taskID)
                     self.updateTask(taskID) { $0.progress = 1; $0.state = .done; $0.fileURL = destMP4 }
-                    self.logger?.log("HLS 转码完成：\(destMP4.lastPathComponent)", level: .info, tag: "VideoSnifferBrowser")
+                    self.logger?.log("HLS 转换完成：\(destMP4.lastPathComponent)", level: .info, tag: "VideoSnifferBrowser")
                 } catch {
                     if Task.isCancelled { throw error }
-                    // 转码失败也不算白下：把合并好的 .ts 留下来。
+                    // 转换失败也不算白下：把合并好的 .ts 留下来。
+                    // 注意（v1.3.0 修）：move 不能用 try? 吞失败——之前 move 失败了
+                    // 还照样报“已保存为 TS 文件”，结果“已下载”列表是空的、文件也没了。
+                    // 现在 move 失败再试 copy，并校验文件真的落盘；都失败就如实报错。
                     let tsDest = self.uniqueDestination(
                         fileName: (fileName as NSString).deletingPathExtension + ".ts"
                     )
-                    try? FileManager.default.moveItem(at: tempURL, to: tsDest)
+                    do {
+                        try FileManager.default.moveItem(at: tempURL, to: tsDest)
+                    } catch {
+                        try FileManager.default.copyItem(at: tempURL, to: tsDest)
+                    }
+                    guard FileManager.default.fileExists(atPath: tsDest.path) else {
+                        throw DownloadError.fileMoveFailed
+                    }
                     let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                     self.updateTask(taskID) {
                         $0.progress = 1; $0.state = .done; $0.fileURL = tsDest
-                        $0.resultNote = "已保存为 TS 文件（MP4 转码失败：\(reason)）"
+                        $0.resultNote = "已保存为 TS 文件（MP4 转换失败：\(reason)）"
                     }
-                    self.logger?.log("HLS 转码失败，已保留 TS：\(tsDest.lastPathComponent)", level: .warn, tag: "VideoSnifferBrowser")
+                    self.logger?.log("HLS 转换失败，已保留 TS：\(tsDest.lastPathComponent)", level: .warn, tag: "VideoSnifferBrowser")
                 }
             } catch {
                 if Task.isCancelled { return }
@@ -696,7 +717,40 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
     }
 
+    /// MPEG-TS 转 MP4（v1.3.0）：先自己重封装（TSRemuxer，不重编码），
+    /// 失败再试系统转码（exportLocalTS）作最后兜底；都失败时把两个原因
+    /// 一起带出来。重封装在后台队列跑，进度折到任务进度的 0.9...1.0。
+    @MainActor
+    private func convertTS(_ tsURL: URL, to dest: URL, presetName: String, taskID: UUID) async throws {
+        do {
+            try await TSRemuxer.remux(tsURL: tsURL, to: dest) { [weak self] fraction in
+                Task { @MainActor in
+                    self?.updateTask(taskID) { $0.progress = 0.9 + 0.1 * fraction }
+                }
+            }
+        } catch {
+            if Task.isCancelled { throw error }
+            let remuxReason = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            logger?.log("TS 重封装失败，改试系统转码：\(remuxReason)",
+                        level: .warn, tag: "VideoSnifferBrowser")
+            do {
+                try await exportLocalTS(tsURL, to: dest, presetName: presetName, taskID: taskID)
+            } catch {
+                if Task.isCancelled { throw error }
+                let exportReason = (error as? LocalizedError)?.errorDescription
+                    ?? error.localizedDescription
+                throw DownloadError.exportFailed(
+                    "重封装失败：\(remuxReason)；系统转码也失败：\(exportReason)"
+                )
+            }
+        }
+    }
+
     /// 本地 .ts 转 MP4（本地文件资产，不走网络，没有头/Cookie 问题）。
+    /// v1.3.0 起只是重封装失败后的最后兜底：AVFoundation 解析不了用户那条
+    /// 裸拼接 MPEG-TS（0 条轨道），但个别它能解析的流仍可能靠它转出来；
+    /// 预检失败时立刻抛错，兜底成本很低，所以保留。
     /// 保留 AVURLAssetHTTPHeaderFieldsKey 字符串字面量（见文件头注释）：
     /// 远端导出路径已由手动下载取代，这里对本地文件不起作用，仅保留该修复不丢失。
     /// v1.2.1：先预检（可播 + 有轨道），再依次试三个预设；失败时把底层
